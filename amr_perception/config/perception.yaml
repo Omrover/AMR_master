@@ -12,8 +12,8 @@ handeye:
     # (26/35 del cuadro).
     squares_x: 7
     squares_y: 5
-    square_size: 0.035
-    marker_size: 0.026
+    square_size: 0.0275
+    marker_size: 0.02
     dictionary: DICT_4X4_50
     min_corners: 12
     max_reproj_px: 1.5
