@@ -6,16 +6,15 @@
   los pixeles de /camera/color/image_raw y se usa con el K de color.
 - El driver publica camera_link -> camera_*_optical_frame; camera_link lo cuelga la
   URDF de arm_link_4 (camera.xacro), así que la cámara queda en el árbol del robot.
-- 640x480 a 30 fps en color: suficiente para el tablero y la NCS1 (300x300), y no
-  satura el USB ni la CPU de la NUC.
+- 640x360 a 10 fps: los defaults del launch de la DCW, que seguro arrancan. Para
+  subirlos, ver `ros2 run orbbec_camera list_camera_profile_mode_node`.
 
-Driver: ros-jazzy-orbbec-camera (OrbbecSDK v2). No trae launch propio de la DCW
-(solo dabai_dcw2), pero sus reglas udev sí la incluyen (0x0659 profundidad, 0x0559
-color): se usa astra.launch.py, que es de la misma familia (protocolo OpenNI), y el
-nodo abre la primera Orbbec que encuentre. Requiere las reglas udev instaladas:
-    sudo cp /opt/ros/jazzy/share/orbbec_camera/udev/99-obsensor-libusb.rules /etc/udev/rules.d/
-    sudo udevadm control --reload-rules && sudo udevadm trigger
-(y reconectar la cámara). Otro launch: driver_launch:=...
+Driver: OrbbecSDK_ROS2 rama `main` (v1.5, OrbbecSDK 1.10), compilado en ~/orbbec_ws.
+El ros-jazzy-orbbec-camera de apt es la v2 y NO enumera la DCW original (su sensor de
+profundidad no tiene número de serie USB: "Failed to query USB device serial number",
+0 dispositivos). Las reglas udev del paquete de apt sí la cubren (0x0659, 0x0559).
+Orden de source: /opt/ros/jazzy -> ~/orbbec_ws/install -> ~/amr_ws/install, para que
+la v1 tape a la de apt (mismo nombre de paquete).
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
@@ -28,13 +27,13 @@ def generate_launch_description():
     arg = LaunchConfiguration
     return LaunchDescription([
         DeclareLaunchArgument('driver_pkg', default_value='orbbec_camera'),
-        DeclareLaunchArgument('driver_launch', default_value='astra.launch.py'),
+        DeclareLaunchArgument('driver_launch', default_value='dabai_dcw.launch.py'),
         DeclareLaunchArgument('color_width', default_value='640'),
-        DeclareLaunchArgument('color_height', default_value='480'),
-        DeclareLaunchArgument('color_fps', default_value='30'),
+        DeclareLaunchArgument('color_height', default_value='360'),
+        DeclareLaunchArgument('color_fps', default_value='10'),
         DeclareLaunchArgument('depth_width', default_value='640'),
-        DeclareLaunchArgument('depth_height', default_value='400'),
-        DeclareLaunchArgument('depth_fps', default_value='30'),
+        DeclareLaunchArgument('depth_height', default_value='360'),
+        DeclareLaunchArgument('depth_fps', default_value='10'),
         DeclareLaunchArgument('point_cloud', default_value='false'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution(
