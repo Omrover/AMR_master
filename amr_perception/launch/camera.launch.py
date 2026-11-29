@@ -9,9 +9,13 @@
 - 640x480 a 30 fps en color: suficiente para el tablero y la NCS1 (300x300), y no
   satura el USB ni la CPU de la NUC.
 
-Driver: OrbbecSDK_ROS2 rama v1 (la DCW es de la familia "legacy"; la v2 de apt
-puede no reconocerla). Si tu paquete o launch tienen otro nombre, cámbialos con
-driver_pkg:= y driver_launch:=.
+Driver: ros-jazzy-orbbec-camera (OrbbecSDK v2). No trae launch propio de la DCW
+(solo dabai_dcw2), pero sus reglas udev sí la incluyen (0x0659 profundidad, 0x0559
+color): se usa astra.launch.py, que es de la misma familia (protocolo OpenNI), y el
+nodo abre la primera Orbbec que encuentre. Requiere las reglas udev instaladas:
+    sudo cp /opt/ros/jazzy/share/orbbec_camera/udev/99-obsensor-libusb.rules /etc/udev/rules.d/
+    sudo udevadm control --reload-rules && sudo udevadm trigger
+(y reconectar la cámara). Otro launch: driver_launch:=...
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
@@ -24,7 +28,7 @@ def generate_launch_description():
     arg = LaunchConfiguration
     return LaunchDescription([
         DeclareLaunchArgument('driver_pkg', default_value='orbbec_camera'),
-        DeclareLaunchArgument('driver_launch', default_value='dabai_dcw.launch.py'),
+        DeclareLaunchArgument('driver_launch', default_value='astra.launch.py'),
         DeclareLaunchArgument('color_width', default_value='640'),
         DeclareLaunchArgument('color_height', default_value='480'),
         DeclareLaunchArgument('color_fps', default_value='30'),
