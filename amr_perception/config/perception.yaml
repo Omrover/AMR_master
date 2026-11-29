@@ -1,0 +1,39 @@
+# Cámara eye-in-hand (Orbbec DaBai DCW en arm_link_4).
+handeye:
+  ros__parameters:
+    image_topic: /camera/color/image_raw
+    camera_info_topic: /camera/color/camera_info
+    base_frame: base_link            # fijo respecto al tablero mientras se captura
+    hand_frame: arm_link_4
+    mount_frame: camera_mount_link   # lo que se calibra (params.xacro: camera_mount_*)
+    report_frame: base_footprint     # ~/board_pose, para compararlo con cinta
+    # Tablero impreso con `ros2 run amr_perception make_board`. square_size es la
+    # medida REAL de un cuadro en la hoja (con regla); marker_size en la misma escala
+    # (26/35 del cuadro).
+    squares_x: 7
+    squares_y: 5
+    square_size: 0.035
+    marker_size: 0.026
+    dictionary: DICT_4X4_50
+    min_corners: 12
+    max_reproj_px: 1.5
+    max_rate_hz: 5.0
+
+object_localizer:
+  ros__parameters:
+    source: tag                      # tag (AprilTag en la pieza) | detections (NCS1)
+    image_topic: /camera/color/image_raw
+    depth_topic: /camera/depth/image_raw      # alineada a color (depth_registration)
+    camera_info_topic: /camera/color/camera_info
+    detections_topic: detections
+    output_frame: base_footprint
+    depth_scale: 0.001               # 16UC1 en mm
+    box_shrink: 0.5
+    max_depth_dt: 0.1
+    tag_family: 36h11
+    tag_size: 0.04
+    # Superficie vista -> punto de agarre, en output_frame. La cámara ve la cara de la
+    # pieza; para agarrarla por la mitad hay que meterse medio espesor.
+    center_offset: [0.0, 0.0, 0.0]
+    continuous: false
+    max_rate_hz: 5.0
