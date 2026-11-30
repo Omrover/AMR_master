@@ -196,6 +196,16 @@ def deproject(u, v, z, k):
     return np.array([(u - k[0, 2]) * z / k[0, 0], (v - k[1, 2]) * z / k[1, 1], z])
 
 
+def horizontal_dir(origin, point):
+    """Dirección unitaria horizontal (z = 0) de origin hacia point; ceros si point está
+    justo arriba o abajo. Sirve para meterse en la pieza en la dirección en que la ve
+    la cámara (de la cara vista hacia su centro)."""
+    v = np.asarray(point, dtype=np.float64) - np.asarray(origin, dtype=np.float64)
+    v[2] = 0.0
+    n = np.linalg.norm(v)
+    return v / n if n > 1e-9 else np.zeros(3)
+
+
 def depth_in_box(depth, box, scale=0.001, shrink=0.5, z_min=0.15, z_max=3.0, min_valid=10):
     """Mediana de la profundidad (m) dentro de la caja (u0, v0, u1, v1), reducida al
     centro por `shrink` (0.5 = la mitad central: evita el fondo en los bordes).
