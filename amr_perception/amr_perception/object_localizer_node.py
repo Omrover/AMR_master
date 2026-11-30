@@ -7,14 +7,18 @@ agarre es horizontal) en output_frame, lista para PickObject FROM_POSE.
 Fuentes de cajas (parámetro source):
   tag         AprilTag 36h11 pegado en la pieza (prueba hoy, sin modelo entrenado).
               target_class: "" o "tag" = cualquiera, "tag:3" = id 3.
-  detections  vision_msgs/Detection2DArray en `detections_topic` (la NCS1), con el
-              stamp de la imagen en que se detectó. target_class = class_id.
+  detections  vision_msgs/Detection2DArray en `detections_topic` (nodo detector: la
+              NCS1 o OpenCV), con el stamp de la imagen en que se detectó. Se procesa
+              al llegar cada detección, con la profundidad y la TF de ESE instante.
+              target_class = nombre de la clase ('bottle'); '' = cualquiera.
 
 La profundidad es la mediana dentro de la mitad central de la caja (sin huecos ni
-fondo); el punto sale en la superficie que ve la cámara. center_offset (m, en
-output_frame) lo lleva al punto de agarre, p. ej. [0, 0, -0.02] para bajar a la mitad
-de una pieza de 4 cm vista desde arriba. Con continuous:=true publica ~/object_pose
-a max_rate_hz para la prueba de precisión con cinta.
+fondo); el punto sale en la superficie que ve la cámara. Para llevarlo al punto de
+agarre:
+  ray_offset     m que se mete en la pieza, en horizontal y en la dirección en que la
+                 mira la cámara (medio fondo de la pieza: 0.02 para una de 4 cm).
+  center_offset  [x, y, z] fijo en output_frame, p. ej. [0, 0, -0.01].
+Con continuous:=true publica ~/object_pose a max_rate_hz para la prueba con cinta.
 """
 import collections
 import threading
@@ -63,6 +67,7 @@ class ObjectLocalizer(Node):
         d('tag_family', '36h11')
         d('tag_size', 0.04)              # m, solo para el respaldo PnP
         d('center_offset', [0.0, 0.0, 0.0])
+        d('ray_offset', 0.0)
         d('continuous', False)
         d('max_rate_hz', 5.0)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -70,7 +75,7 @@ class ObjectLocalizer(Node):
         self.bridge = CvBridge()
         self.k = self.dist = None
         self.depths = collections.deque(maxlen=15)     # (stamp_ns, arrival, imagen)
-        self.dets = collections.deque(maxlen=15)       # Detection2DArray
+        self.images = collections.deque(maxlen=15)     # (stamp_ns, Image), modo detections
         self.lock = threading.Lock()
         self.results = []                              # Found de la última imagen
         self.result_arrival = 0.0
@@ -92,7 +97,7 @@ class ObjectLocalizer(Node):
                                  callback_group=cam)
         if p('source') == 'detections':
             self.create_subscription(Detection2DArray, p('detections_topic'),
-                                     self.dets.append, 10, callback_group=cam)
+                                     self.on_detections, 10, callback_group=cam)
         self.create_service(DetectObject, 'detect_object', self.on_detect,
                             callback_group=MutuallyExclusiveCallbackGroup())
         self.get_logger().info(f'fuente {p("source")} -> {p("output_frame")}')
@@ -131,23 +136,20 @@ class ObjectLocalizer(Node):
 
     # ------------------------------------------------------------ cajas
 
-    def boxes(self, img, stamp_ns):
-        """[(clase, score, (u0, v0, u1, v1), z_respaldo o None)] en pixeles de color."""
+    def tag_boxes(self, img):
+        """[(clase, score, (u0, v0, u1, v1), z_respaldo)] de los AprilTag de la imagen."""
         out = []
-        if self.p('source') == 'tag':
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            for tid, c in markers.detect(gray, self.p('tag_family')):
-                z_pnp = markers.tag_center_depth(c, float(self.p('tag_size')), self.k, self.dist)
-                box = (c[:, 0].min(), c[:, 1].min(), c[:, 0].max(), c[:, 1].max())
-                out.append((f'tag:{tid}', 1.0, box, z_pnp))
-            return out
-        with self.lock:
-            arrays = list(self.dets)
-        if not arrays:
-            return out
-        arr = min(arrays, key=lambda a: abs(Time.from_msg(a.header.stamp).nanoseconds - stamp_ns))
-        if abs(Time.from_msg(arr.header.stamp).nanoseconds - stamp_ns) > 0.15e9:
-            return out
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        for tid, c in markers.detect(gray, self.p('tag_family')):
+            z_pnp = markers.tag_center_depth(c, float(self.p('tag_size')), self.k, self.dist)
+            box = (c[:, 0].min(), c[:, 1].min(), c[:, 0].max(), c[:, 1].max())
+            out.append((f'tag:{tid}', 1.0, box, z_pnp))
+        return out
+
+    @staticmethod
+    def detection_boxes(arr):
+        """Detection2DArray -> [(clase, score, (u0, v0, u1, v1), None)] en pixeles."""
+        out = []
         for det in arr.detections:
             if not det.results:
                 continue
@@ -166,23 +168,58 @@ class ObjectLocalizer(Node):
 
     # ------------------------------------------------------------ proceso
 
-    def on_image(self, msg):
-        now = time.monotonic()
+    def wanted(self, now):
+        """¿Hay que procesar ahora? (continuo o un detect_object esperando, y la tasa)."""
         if self.k is None or (not self.p('continuous') and self.pending == 0):
-            return
+            return False
         if now - self.last_t < 1.0 / max(self.p('max_rate_hz'), 0.1):
-            return
+            return False
         self.last_t = now
+        return True
+
+    def on_image(self, msg):
+        if self.p('source') == 'detections':
+            with self.lock:
+                self.images.append((Time.from_msg(msg.header.stamp).nanoseconds, msg))
+            return
+        now = time.monotonic()
+        if not self.wanted(now):
+            return
         img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        stamp = Time.from_msg(msg.header.stamp)
+        self.process(msg.header, img, img.shape[:2], self.tag_boxes(img), now)
+
+    def on_detections(self, arr):
+        now = time.monotonic()
+        if not self.wanted(now):
+            return
+        stamp = Time.from_msg(arr.header.stamp).nanoseconds
+        with self.lock:
+            same = [m for s, m in self.images if abs(s - stamp) < 1e6]
+        img = self.bridge.imgmsg_to_cv2(same[-1], desired_encoding='bgr8') if same else None
+        header = arr.header
+        if same and not header.frame_id:
+            header = same[-1].header
+        self.process(header, img, img.shape[:2] if img is not None else None,
+                     self.detection_boxes(arr), now)
+
+    def process(self, header, img, size, boxes, now):
+        """Cajas en pixeles de color -> puntos en output_frame (profundidad + K + TF)."""
+        stamp = Time.from_msg(header.stamp)
         depth = self.depth_for(stamp.nanoseconds)
-        t_out_cam = self.lookup(self.p('output_frame'), msg.header.frame_id, stamp)
+        t_out_cam = self.lookup(self.p('output_frame'), header.frame_id, stamp)
+        if t_out_cam is None:
+            self.get_logger().warning(
+                f'sin TF {self.p("output_frame")} -> {header.frame_id}',
+                throttle_duration_sec=5.0)
         found = []
         off = np.asarray(self.p('center_offset'), dtype=np.float64)
-        for cls, score, box, z_pnp in self.boxes(img, stamp.nanoseconds):
+        ray_off = float(self.p('ray_offset'))
+        for cls, score, box, z_pnp in boxes:
             z = None
             if depth is not None:
-                sy, sx = depth.shape[0] / img.shape[0], depth.shape[1] / img.shape[1]
+                sy, sx = (1.0, 1.0)
+                if size is not None:
+                    sy, sx = depth.shape[0] / size[0], depth.shape[1] / size[1]
                 z = g.depth_in_box(depth, (box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy),
                                    scale=float(self.p('depth_scale')),
                                    shrink=float(self.p('box_shrink')))
@@ -192,15 +229,17 @@ class ObjectLocalizer(Node):
                 continue
             uv = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
             p_cam = g.deproject(uv[0], uv[1], z, self.k)
-            xyz = (t_out_cam @ np.append(p_cam, 1.0))[:3] + off
+            xyz = (t_out_cam @ np.append(p_cam, 1.0))[:3]
+            xyz = xyz + ray_off * g.horizontal_dir(t_out_cam[:3, 3], xyz) + off
             found.append(Found(cls, score, box, uv, z, xyz, self.p('output_frame'),
-                               msg.header.stamp, now))
+                               header.stamp, now))
         with self.lock:
             self.results = found
             self.result_arrival = now
         if found and self.p('continuous'):
             self.pub_pose.publish(self.pose(max(found, key=lambda f: f.score)))
-        self.publish_debug(img, found, depth is None, msg.header)
+        if img is not None:
+            self.publish_debug(img, found, depth is None, header)
 
     def pose(self, f):
         m = PoseStamped()

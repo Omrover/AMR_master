@@ -1,0 +1,170 @@
+# Entrenar el detector de piezas para la NCS1
+
+SSD-MobileNet v2 afinado desde el modelo de COCO con TensorFlow 1.15 + Object Detection
+API, convertido a IR FP16 con el Model Optimizer **2020.3**. Es la única cadena que
+termina corriendo en la NCS1: OpenVINO 2020.3 es la última versión que soporta el
+Myriad 2, y su Model Optimizer solo convierte detectores de la API de **TF1**.
+
+```
+capture_dataset ─► etiquetar (VOC) ─► voc_to_tfrecord ─► make_config ─► train.py
+   ─► export_inference_graph ─► check_model ─► mo_tf.py (IR FP16) ─► ~/amr_models
+   ─► ncs_server_docker --device CPU ─► --device MYRIAD ─► detector classes:=...
+```
+
+| Archivo | Qué hace |
+|---|---|
+| `Dockerfile` | TF 1.15.5 (Python 3.6) + Object Detection API v1.13.0 + dependencias del Model Optimizer |
+| `voc_to_tfrecord.py` | XML de labelImg/CVAT → `train.record`, `val.record`, `label_map.pbtxt`, `piezas.labels` |
+| `make_config.py` | `pipeline.config` desde el ejemplo `ssd_mobilenet_v2_coco.config` de la API |
+| `check_model.py` | Corre el `.pb` exportado sobre imágenes que no se usaron para entrenar: cajas dibujadas, recall por clase y falsas detecciones |
+
+Nada de esto se probó de punta a punta todavía (no había dataset). Los scripts sí
+están revisados contra la API v1.13.0 y el Model Optimizer 2020.3 que hay en la NUC.
+
+## Tiempos esperados
+
+| Paso | Tiempo |
+|---|---|
+| Captura (E1) | 30–45 min para ~300 imágenes |
+| Etiquetado (E2) | ~10 s por imagen → ~1 h para 300 |
+| Imagen de Docker (E3, una vez) | ~10 min (descarga ~1.5 GB) |
+| Entrenamiento (E6) en la NUC (i3, 4 hilos, CPU) | ~2–4 s por paso con batch 8 → 3000 pasos ≈ 2–3 h. Déjalo corriendo de noche |
+| Exportar + convertir + probar (E7–E10) | 15 min |
+
+## Carpetas
+
+```bash
+mkdir -p ~/amr_train/{dataset/images,dataset/xml,data,pretrained,train,export,ir,check}
+T=~/amr_train
+C=~/amr_ws/src/AMR_master/amr_perception/training
+MO=~/repos/intel-ncs-legacy-lab/ncs1/converter/model_optimizer
+# Entrar al contenedor (todos los pasos E4–E9 van dentro de él):
+sudo docker run --rm -it --user $(id -u):$(id -g) -e HOME=/tmp \
+    -v $T:/work -v $C:/code:ro -v $MO:/mo:ro amr-ssd-train:tf1.15 bash
+```
+
+## E0. Clases
+
+Nombres en minúsculas, sin espacios ni acentos: `pieza_a`, `pieza_b`. Ese nombre es el
+`class_id` que publica el detector y el `target_class` de `detect_object`.
+
+## E1. Captura (robot y cámara encendidos)
+
+```bash
+ros2 launch amr_perception camera.launch.py
+ros2 run amr_perception capture_dataset --out ~/amr_train/dataset/images --prefix s1 --count 150
+```
+
+- **Desde donde las va a ver el robot:** brazo en `scan` y robot frente a la mesa, a la
+  distancia de trabajo. Muévete alrededor: mueve el robot ±20 cm, gira la pieza, cámbiala
+  de lugar en la mesa, cambia la luz.
+- **Variedad:** distancias de 25–60 cm, la pieza en el centro y en las orillas de la
+  imagen, de pie y acostada, varias piezas juntas y parcialmente tapadas.
+- **Negativas (~10 %):** la mesa vacía y objetos que NO son piezas. Bajan las detecciones
+  falsas.
+- **Una sesión aparte para probar** (`--prefix test --out ~/amr_train/test_images`), en
+  otro momento o con otra luz. No se etiqueta para entrenar: es la prueba honesta (E8).
+- Cuántas: **150–300 por clase** para empezar.
+
+## E2. Etiquetado (formato Pascal VOC)
+
+**labelImg** en la laptop (`pip install labelImg`, luego `labelImg`) o **CVAT**
+(exportar "PASCAL VOC 1.1").
+- *Open Dir* = `images`, *Change Save Dir* = `xml`, formato **PascalVOC**.
+- Caja **ajustada** a la pieza, **todas** las piezas visibles (también las cortadas por
+  el borde si se ve más de la mitad), mismo nombre de clase siempre.
+- Las imágenes negativas no llevan XML (se agregan con `--negatives`).
+
+Copia `images/` y `xml/` a `~/amr_train/dataset/` en la NUC.
+
+## E3. Imagen de Docker y modelo base (una vez)
+
+```bash
+sudo docker build -t amr-ssd-train:tf1.15 $C
+cd ~/amr_train/pretrained
+wget http://download.tensorflow.org/models/object_detection/ssd_mobilenet_v2_coco_2018_03_29.tar.gz
+tar xzf ssd_mobilenet_v2_coco_2018_03_29.tar.gz
+```
+
+## E4. TFRecords (en el contenedor)
+
+```bash
+python3 /code/voc_to_tfrecord.py --images /work/dataset/images --annotations /work/dataset/xml \
+    --classes pieza_a,pieza_b --out /work/data --negatives
+```
+
+**Esperado:** `train: N imágenes (k negativas), objetos {'pieza_a': ..., 'pieza_b': ...}` y
+lo mismo para val. **Si dice `clases ignoradas`:** hay nombres mal escritos en el
+etiquetado; corrígelos o agrégalos a `--classes`.
+
+## E5. Config
+
+```bash
+python3 /code/make_config.py --data /work/data \
+    --checkpoint /work/pretrained/ssd_mobilenet_v2_coco_2018_03_29/model.ckpt \
+    --out /work/train/pipeline.config --steps 3000 --batch 8
+```
+
+## E6. Entrenar
+
+```bash
+python3 /models/research/object_detection/legacy/train.py --logtostderr \
+    --train_dir=/work/train --pipeline_config_path=/work/train/pipeline.config
+```
+
+- Imprime `global step N: loss = X`. La pérdida empieza en ~10–15 y debe bajar a ~1–3.
+  Guarda un checkpoint cada 10 min (`/work/train/model.ckpt-N`). Puedes cortar con
+  Ctrl+C en cualquier momento y exportar el último.
+- **Si se queda sin memoria** (el proceso muere sin error): `--batch 4` en E5.
+- **Si la pérdida no baja de ~5 tras 1000 pasos:** revisa las etiquetas
+  (`check_model.py` sobre imágenes de entrenamiento debe dibujar cajas razonables).
+
+## E7. Exportar
+
+```bash
+CKPT=$(ls /work/train/model.ckpt-*.index | sort -t- -k2 -n | tail -1); CKPT=${CKPT%.index}
+python3 /models/research/object_detection/export_inference_graph.py --input_type image_tensor \
+    --pipeline_config_path /work/train/pipeline.config --trained_checkpoint_prefix $CKPT \
+    --output_directory /work/export
+```
+
+## E8. Probar el modelo antes de convertirlo
+
+```bash
+python3 /code/check_model.py --model /work/export/frozen_inference_graph.pb \
+    --images /work/test_images --labels /work/data/piezas.labels --out /work/check
+```
+
+Para medir el recall, etiqueta también la sesión de prueba y pasa `--annotations`.
+**Pasa si:** recall ≥ 90 % por clase con score ≥ 0.5 y menos de 0.1 detecciones falsas
+por imagen. Si no, más imágenes de los casos que falla (mira `check/`) y reentrena.
+
+## E9. Convertir a IR FP16 (Model Optimizer 2020.3)
+
+```bash
+python3 /mo/mo_tf.py --input_model /work/export/frozen_inference_graph.pb \
+    --transformations_config /mo/extensions/front/tf/ssd_v2_support.json \
+    --tensorflow_object_detection_api_pipeline_config /work/export/pipeline.config \
+    --reverse_input_channels --data_type FP16 --input_shape [1,300,300,3] \
+    --model_name piezas --output_dir /work/ir
+cp /work/data/piezas.labels /work/ir/
+```
+
+- `--reverse_input_channels`: la red se entrenó en RGB y el detector le manda BGR.
+- La normalización de la entrada queda dentro del IR: el servidor le pasa la imagen tal cual.
+- **Si el Model Optimizer falla en el reemplazo de `Postprocessor`:** prueba con
+  `ssd_support_api_v1.14.json` en lugar de `ssd_v2_support.json`.
+
+## E10. Desplegar y probar (fuera del contenedor)
+
+```bash
+cp ~/amr_train/ir/piezas.{xml,bin,labels} ~/amr_models/
+ros2 run amr_perception ncs_server_docker --model ~/amr_models/piezas.xml --device CPU   # 1º
+ros2 run amr_perception ncs_server_docker --model ~/amr_models/piezas.xml               # NCS1
+ros2 launch amr_perception perception.launch.py source:=detections
+```
+
+En `rqt_image_view` → `/detector/debug_image`: cajas sobre las piezas. Para quedarte solo con
+las piezas, pon `classes: 'pieza_a,pieza_b'` en el bloque `detector` de `perception.yaml`.
+**Si en CPU detecta y en MYRIAD no** (o con scores muy distintos), la conversión FP16
+perdió precisión: reporta el caso; casi nunca pasa con SSD-MobileNet.

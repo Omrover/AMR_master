@@ -32,8 +32,36 @@ object_localizer:
     max_depth_dt: 0.1
     tag_family: 36h11
     tag_size: 0.04
-    # Superficie vista -> punto de agarre, en output_frame. La cámara ve la cara de la
-    # pieza; para agarrarla por la mitad hay que meterse medio espesor.
+    # Superficie vista -> punto de agarre. La cámara ve la cara de la pieza; para
+    # agarrarla por la mitad hay que meterse medio fondo: ray_offset (m, horizontal, en
+    # la dirección en que la cámara la ve) y/o center_offset ([x, y, z] fijo en
+    # output_frame).
+    ray_offset: 0.0
     center_offset: [0.0, 0.0, 0.0]
     continuous: false
     max_rate_hz: 5.0
+
+# Detector de cajas (source:=detections). backend ncs = la NCS1 a través de ncs_server
+# (arrancarlo antes: `ros2 run amr_perception ncs_server_docker`); opencv = el mismo
+# SSD en el CPU de la NUC con cv2.dnn (sin stick).
+detector:
+  ros__parameters:
+    backend: ncs
+    image_topic: /camera/color/image_raw
+    detections_topic: detections
+    conf_threshold: 0.5
+    classes: ''                      # 'bottle' o 'pieza_a,pieza_b'; '' = todas
+    max_rate_hz: 15.0
+    labels_file: ''                  # '' = las del servidor / <modelo>.labels / VOC
+    ncs_host: 127.0.0.1
+    ncs_port: 5555
+    ncs_timeout: 3.0
+    # backend opencv. MobileNet-SSD de Caffe (VOC): escala 1/127.5, media 127.5, BGR.
+    # Para el .pb de TF Object Detection API (con su .pbtxt de tf_text_graph_ssd.py):
+    # opencv_scale 1.0, opencv_mean [0.0, 0.0, 0.0], opencv_swap_rb true.
+    opencv_model: ~/amr_models/mobilenet-ssd.caffemodel
+    opencv_config: ~/amr_models/mobilenet-ssd.prototxt
+    opencv_input: [300, 300]
+    opencv_scale: 0.007843
+    opencv_mean: [127.5, 127.5, 127.5]
+    opencv_swap_rb: false

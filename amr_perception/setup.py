@@ -18,7 +18,7 @@ setup(
     zip_safe=True,
     maintainer='Omrover',
     maintainer_email='sanduich13@gmail.com',
-    description='Calibración hand-eye, prueba PnP y object_localizer de la cámara eye-in-hand.',
+    description='Cámara eye-in-hand: hand-eye, PnP, detector (NCS1/OpenCV) y object_localizer.',
     license='MIT',
     tests_require=['pytest'],
     entry_points={'console_scripts': [
@@ -26,5 +26,9 @@ setup(
         'handeye_sequence = amr_perception.handeye_sequence:main',
         'object_localizer = amr_perception.object_localizer_node:main',
         'make_board = amr_perception.make_board:main',
+        'detector = amr_perception.detector_node:main',
+        'ncs_server_docker = amr_perception.ncs_docker:main',
+        'capture_dataset = amr_perception.capture_dataset:main',
+        'pick_demo = amr_perception.pick_demo:main',
     ]},
 )
