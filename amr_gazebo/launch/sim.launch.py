@@ -22,8 +22,7 @@ from ament_index_python.packages import get_package_share_directory
 
 
 en_vnc = os.environ.get('DISPLAY', ':0') != ':0'
-prefijo_vgl = 'vglrun' if (en_vnc and shutil.which('vglrun')) else ''
-
+prefijo_vgl = 'vglrun -d egl' if (en_vnc and shutil.which('vglrun')) else ''
 def spawn_robot(context):
     share = get_package_share_directory('amr_gazebo')
     urdf = xacro.process_file(os.path.join(share, 'urdf', 'amr_sim.urdf.xacro'),
@@ -44,10 +43,9 @@ def gz_args(context):
     world = LaunchConfiguration('world').perform(context)
     if not os.path.isabs(world):
         world = os.path.join(get_package_share_directory('amr_gazebo'), 'worlds', world)
+
     headless = LaunchConfiguration('gui').perform(context).lower() != 'true'
     if LaunchConfiguration('render').perform(context).lower() != 'true':
-        # Sin el sistema Sensors no se crea el motor de render: LiDAR y cámara quedan
-        # inactivos, pero física, IMU, odometría y brazo funcionan (CI, equipos sin GPU).
         with open(world) as f:
             sdf = f.read()
         start = sdf.find('<plugin filename="gz-sim-sensors-system"')
@@ -55,20 +53,41 @@ def gz_args(context):
         world = os.path.join(tempfile.gettempdir(), 'amr_world_norender.sdf')
         with open(world, 'w') as f:
             f.write(sdf[:start] + sdf[end:] if start >= 0 else sdf)
+
     render = 'norender' not in world
-    args = f'-r {world}' + (' -s' if headless else '')
-    if headless and render:
-        args += ' --headless-rendering'
-    # Directo y sin shell: ros_gz_sim/gz_sim.launch.py lo arranca con "sh -c" y, al
-    # detener el launch, el SIGINT le llega a sh y el servidor de Gazebo queda
-    # huérfano consumiendo CPU. Si Gazebo termina, se cierra todo el launch.
-    acciones = [ExecuteProcess(cmd=['gz', 'sim'] + args.split(), output='screen',
-                               name='gazebo', on_exit=Shutdown())]
+
+    # El servidor SIEMPRE va con -s para no duplicar la GUI.
+    # --headless-rendering fuerza EGL directo en la GPU para LiDAR/cámara.
+    cmd_server = ['gz', 'sim', '-r', '-s', world]
+    if render:
+        cmd_server.append('--headless-rendering')
+
+    acciones = [
+        ExecuteProcess(
+            cmd=cmd_server,
+            prefix=prefijo_vgl if render else '',
+            output='screen',
+            name='gazebo_server',
+            on_exit=Shutdown(),
+        )
+    ]
+
     if not headless:
-        # Separa el proceso de GUI para asignarle recursos de GPU y esta no se cuelgue si el servidor de Gazebo se bloquea.
-        acciones.append(TimerAction(period=2.0, actions=[ExecuteProcess(cmd=['gz', 'gui'], prefix=prefijo_vgl, output='screen',
-                                        name='gazebo_gui', on_exit=Shutdown())]))
-        
+        acciones.append(
+            TimerAction(
+                period=2.0,
+                actions=[
+                    ExecuteProcess(
+                        cmd=['gz', 'sim', '-g'],
+                        prefix=prefijo_vgl,
+                        output='screen',
+                        name='gazebo_gui',
+                        on_exit=Shutdown(),
+                    )
+                ],
+            )
+        )
+
     return acciones
 
 
@@ -87,6 +106,7 @@ def generate_launch_description():
         DeclareLaunchArgument('yaw', default_value='0.0'),
         DeclareLaunchArgument('mqtt_prefix', default_value='omrover/mm01'),
         DeclareLaunchArgument('battery_volt', default_value='25.0'),
+        SetEnvironmentVariable('QT_X11_NO_MITSHM', '1'),
         SetEnvironmentVariable('GZ_SIM_RESOURCE_PATH', os.pathsep.join(filter(None, [
             os.path.dirname(get_package_share_directory('amr_description')),
             os.path.join(get_package_share_directory('amr_gazebo'), 'models'),
