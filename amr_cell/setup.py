@@ -6,7 +6,7 @@ package_name = 'amr_cell'
 
 setup(
     name=package_name,
-    version='0.1.0',
+    version='0.2.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -18,11 +18,11 @@ setup(
     zip_safe=True,
     maintainer='Omrover',
     maintainer_email='sanduich13@gmail.com',
-    description='Comunicación MQTT con el PLC de la celda (aviso de pieza colocada).',
+    description='Celda con FactoryTalk Optix por MQTT (rutina mandada por Optix).',
     license='MIT',
     tests_require=['pytest'],
     entry_points={'console_scripts': [
-        'cell_client = amr_cell.cell_client:main',
-        'cell_sim = amr_cell.cell_sim:main',
+        'optix_bridge = amr_cell.optix_bridge:main',
+        'optix_sim = amr_cell.optix_sim:main',
     ]},
 )

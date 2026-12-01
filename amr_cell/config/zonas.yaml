@@ -1,0 +1,8 @@
+# Zonas de la celda en el frame map. Copiar a ~/maps/zonas.yaml y medirlas en el mapa del
+# laboratorio: llevar el robot a cada zona (teleop) y leer
+#   ros2 run tf2_ros tf2_echo map base_footprint
+# Las que queden en null no se pueden usar con navegacion_real: true.
+zonas:
+  INICIO: {x: null, y: null, yaw_deg: null}   # frente a la mesa de las piezas
+  UR3: {x: null, y: null, yaw_deg: null}      # frente a la mesa del UR3 (drop_pose al llegar)
+  CARGA: {x: null, y: null, yaw_deg: null}    # sin usar si carga_dock_id = home_dock
