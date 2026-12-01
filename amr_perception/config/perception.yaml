@@ -36,8 +36,11 @@ object_localizer:
     # agarrarla por la mitad hay que meterse medio fondo: ray_offset (m, horizontal, en
     # la dirección en que la cámara la ve) y/o center_offset ([x, y, z] fijo en
     # output_frame).
-    ray_offset: 0.0
-    center_offset: [0.0, 0.0, 0.0]
+    # Ajustados en C6 (2026-11-30) con la caja del tag 1: agarre centrado. ray_offset
+    # incluye medio fondo de ESA caja; para otra pieza, cambia esa parte. center_offset y
+    # corrige ~1 cm lateral repetible (cámara o cero de q1).
+    ray_offset: 0.04
+    center_offset: [0.0, -0.01, 0.0]
     continuous: false
     max_rate_hz: 5.0
 
