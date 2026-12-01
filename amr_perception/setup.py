@@ -24,6 +24,7 @@ setup(
     entry_points={'console_scripts': [
         'handeye = amr_perception.handeye_node:main',
         'handeye_sequence = amr_perception.handeye_sequence:main',
+        'handeye_solve = amr_perception.handeye_io:main',
         'object_localizer = amr_perception.object_localizer_node:main',
         'make_board = amr_perception.make_board:main',
         'detector = amr_perception.detector_node:main',

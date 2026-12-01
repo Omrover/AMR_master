@@ -11,6 +11,8 @@ Servicios (std_srvs/Trigger), con el brazo QUIETO y la base sin moverse:
   ~/solve    calibra (cv2.calibrateHandEye, el mejor de 5 métodos), dice qué tan quieto
              queda el tablero entre muestras y escribe output_file con los valores
              nuevos de camera_mount_xyz / camera_mount_rpy para params.xacro.
+Cada captura reescribe samples_file con todas las muestras: si algo falla, se
+recalcula sin el robot con `ros2 run amr_perception handeye_solve`.
   ~/clear    borra las muestras.
 
 handeye_sequence mueve el brazo por una lista de poses y llama a capture y solve.
@@ -22,7 +24,6 @@ import time
 
 import numpy as np
 import rclpy
-import yaml
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -36,6 +37,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from amr_perception import geometry as g
+from amr_perception import handeye_io as hio
 from amr_perception.board import Board
 
 try:
@@ -53,10 +55,6 @@ def pose_msg(t, frame, stamp):
     m.pose.orientation.x, m.pose.orientation.y = q[0], q[1]
     m.pose.orientation.z, m.pose.orientation.w = q[2], q[3]
     return m
-
-
-def fmt(v, nd=4):
-    return '"' + ' '.join(f'{x:.{nd}f}' for x in v) + '"'
 
 
 class HandEye(Node):
@@ -78,7 +76,8 @@ class HandEye(Node):
         d('min_corners', 12)
         d('max_reproj_px', 1.5)
         d('max_rate_hz', 5.0)
-        d('output_file', os.path.expanduser('~/handeye_result.yaml'))
+        d('output_file', os.path.expanduser(hio.RESULT))
+        d('samples_file', os.path.expanduser(hio.SAMPLES))   # se reescribe en cada captura
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.p = p
         self.board = Board(p('squares_x'), p('squares_y'), p('square_size'),
@@ -197,6 +196,7 @@ class HandEye(Node):
             resp.success, resp.message = False, 'sin TF base -> mano'
             return resp
         self.samples.append((t_base_hand, t_cam_board, n, err))
+        self.save_samples()
         spread = math.degrees(g.rotation_spread([s[0] for s in self.samples]))
         resp.success = True
         resp.message = (f'muestra {len(self.samples)}: {n} esquinas, {err:.2f} px, '
@@ -207,64 +207,41 @@ class HandEye(Node):
 
     def on_clear(self, req, resp):
         self.samples = []
+        self.save_samples()
         resp.success, resp.message = True, 'muestras borradas'
         return resp
 
-    def on_solve(self, req, resp):
-        if len(self.samples) < 5:
-            resp.success = False
-            resp.message = f'{len(self.samples)} muestras: hacen falta 5 o más (mejor 12-15)'
-            return resp
-        a = [s[0] for s in self.samples]
-        b = [s[1] for s in self.samples]
-        try:
-            res = g.solve_hand_eye(a, b)
-        except (RuntimeError, ValueError) as e:
-            resp.success, resp.message = False, str(e)
-            return resp
+    def static_tfs(self):
+        """(soporte -> óptico, mano -> soporte de la URDF), o None si no están."""
         hand, mount = self.p('hand_frame'), self.p('mount_frame')
-        t_mount_opt = self.lookup(mount, self.optical_frame)
-        t_hand_mount_old = self.lookup(hand, mount)
-        if t_mount_opt is None or t_hand_mount_old is None:
+        opt = self.optical_frame
+        return (self.lookup(mount, opt) if opt else None), self.lookup(hand, mount)
+
+    def save_samples(self):
+        """Todas las muestras a samples_file: un fallo después no pierde la secuencia."""
+        try:
+            t_mount_opt, t_hand_mount = self.static_tfs()
+            frames = {k: self.p(k) for k in ('base_frame', 'hand_frame', 'mount_frame')}
+            frames['optical_frame'] = self.optical_frame or ''
+            hio.write_yaml(self.p('samples_file'),
+                           hio.samples_doc(self.samples, t_mount_opt, t_hand_mount, frames))
+        except Exception as e:  # noqa: BLE001 - guardar nunca debe tumbar la captura
+            self.get_logger().warning(f'no pude guardar las muestras: {e}')
+
+    def on_solve(self, req, resp):
+        t_mount_opt, t_hand_mount = self.static_tfs()
+        try:
+            out, msg = hio.solve_report(self.samples, t_mount_opt, t_hand_mount)
+            path = self.p('output_file')
+            hio.write_yaml(path, out)
+        except Exception as e:  # noqa: BLE001 - el nodo no debe caerse en solve
             resp.success = False
-            resp.message = f'sin TF {mount} -> {self.optical_frame} (¿driver y URDF arriba?)'
+            resp.message = (f'{type(e).__name__}: {e}. Las muestras están en '
+                            f'{self.p("samples_file")} (`ros2 run amr_perception handeye_solve`)')
+            self.get_logger().error(resp.message)
             return resp
-        t_hand_mount = g.mount_from_hand_eye(res['x'], t_mount_opt)
-        xyz = t_hand_mount[:3, 3]
-        rpy = g.rpy_from_matrix(t_hand_mount[:3, :3])
-        dpos = 1000 * np.linalg.norm(xyz - t_hand_mount_old[:3, 3])
-        drot = math.degrees(g.rotation_angle(t_hand_mount[:3, :3] @
-                                             t_hand_mount_old[:3, :3].T))
-        rms = 1000 * math.sqrt(np.mean(np.square(res['pos_err'])))
-        worst = int(np.argmax(res['pos_err']))
-        out = {
-            'camera_mount_xyz': fmt(xyz, 5),
-            'camera_mount_rpy': fmt(rpy, 4),
-            'method': res['method'],
-            'samples': len(self.samples),
-            'rotation_spread_deg': round(math.degrees(g.rotation_spread(a)), 1),
-            'board_still_rms_mm': round(rms, 2),
-            'board_still_max_mm': round(1000 * res['max_pos'], 2),
-            'board_still_max_deg': round(math.degrees(max(res['rot_err'])), 2),
-            'worst_sample': worst + 1,
-            'change_vs_urdf_mm': round(dpos, 1),
-            'change_vs_urdf_deg': round(drot, 2),
-            'methods': {k: {'rms_mm': round(1000 * v[0], 2), 'max_mm': round(1000 * v[1], 2),
-                            'max_deg': round(v[2], 2)} for k, v in res['summary'].items()},
-            'raw': [{'base_hand': s[0].round(6).tolist(), 'cam_board': s[1].round(6).tolist(),
-                     'corners': int(s[2]), 'reproj_px': round(float(s[3]), 3)}
-                    for s in self.samples],
-        }
-        path = self.p('output_file')
-        with open(path, 'w', encoding='utf-8') as f:
-            yaml.safe_dump(out, f, sort_keys=False, allow_unicode=True)
         resp.success = True
-        resp.message = (
-            f'{res["method"]}: el tablero queda quieto a {rms:.1f} mm rms '
-            f'(peor {1000 * res["max_pos"]:.1f} mm, muestra {worst + 1}). '
-            f'camera_mount_xyz={out["camera_mount_xyz"]} camera_mount_rpy='
-            f'{out["camera_mount_rpy"]} (cambia {dpos:.1f} mm y {drot:.1f}° vs la URDF). '
-            f'Guardado en {path}')
+        resp.message = f'{msg}. Guardado en {path}'
         self.get_logger().info(resp.message)
         return resp
 
