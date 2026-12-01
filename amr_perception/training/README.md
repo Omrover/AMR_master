@@ -14,7 +14,7 @@ capture_dataset ─► etiquetar (VOC) ─► voc_to_tfrecord ─► make_config
 | Archivo | Qué hace |
 |---|---|
 | `Dockerfile` | TF 1.15.5 (Python 3.6) + Object Detection API v1.13.0 + dependencias del Model Optimizer |
-| `voc_to_tfrecord.py` | XML de labelImg/CVAT → `train.record`, `val.record`, `label_map.pbtxt`, `piezas.labels` |
+| `voc_to_tfrecord.py` | XML VOC (makesense.ai/labelImg/CVAT) → `train.record`, `val.record`, `label_map.pbtxt`, `piezas.labels`. Con `--check` revisa lo etiquetado sin TensorFlow |
 | `make_config.py` | `pipeline.config` desde el ejemplo `ssd_mobilenet_v2_coco.config` de la API |
 | `check_model.py` | Corre el `.pb` exportado sobre imágenes que no se usaron para entrenar: cajas dibujadas, recall por clase y falsas detecciones |
 
@@ -52,30 +52,55 @@ Nombres en minúsculas, sin espacios ni acentos: `pieza_a`, `pieza_b`. Ese nombr
 
 ```bash
 ros2 launch amr_perception camera.launch.py
-ros2 run amr_perception capture_dataset --out ~/amr_train/dataset/images --prefix s1 --count 150
+ros2 run amr_perception capture_dataset --key --out ~/amr_train/dataset/images --prefix cil --count 150
+ros2 run amr_perception capture_dataset --key --out ~/amr_train/dataset/images --prefix neg --count 30
 ```
+`--key`: una foto por tecla (espacio), `q` termina. Las negativas llevan el prefijo **`neg`**:
+así una foto sin XML se distingue de una que alguien olvidó etiquetar.
 
 - **Desde donde las va a ver el robot:** brazo en `scan` y robot frente a la mesa, a la
   distancia de trabajo. Muévete alrededor: mueve el robot ±20 cm, gira la pieza, cámbiala
   de lugar en la mesa, cambia la luz.
 - **Variedad:** distancias de 25–60 cm, la pieza en el centro y en las orillas de la
   imagen, de pie y acostada, varias piezas juntas y parcialmente tapadas.
-- **Negativas (~10 %):** la mesa vacía y objetos que NO son piezas. Bajan las detecciones
-  falsas.
+- **Negativas (~10 %, prefijo `neg`):** la mesa vacía y objetos parecidos que NO son la
+  pieza (latas, botellas). Bajan las detecciones falsas.
+- **Cerca, como la va a ver el robot:** la mayoría con la pieza a 30–60 cm, en el tercio
+  inferior de la imagen (la zona de agarre vista desde `scan`). Fotos con la pieza muy lejos
+  (menos de ~15 px) estorban: bórralas.
 - **Una sesión aparte para probar** (`--prefix test --out ~/amr_train/test_images`), en
   otro momento o con otra luz. No se etiqueta para entrenar: es la prueba honesta (E8).
 - Cuántas: **150–300 por clase** para empezar.
 
 ## E2. Etiquetado (formato Pascal VOC)
 
-**labelImg** en la laptop (`pip install labelImg`, luego `labelImg`) o **CVAT**
-(exportar "PASCAL VOC 1.1").
-- *Open Dir* = `images`, *Change Save Dir* = `xml`, formato **PascalVOC**.
-- Caja **ajustada** a la pieza, **todas** las piezas visibles (también las cortadas por
-  el borde si se ve más de la mitad), mismo nombre de clase siempre.
-- Las imágenes negativas no llevan XML (se agregan con `--negatives`).
+**makesense.ai** (en el navegador; las fotos no salen de la laptop) o **CVAT** (exportar
+"PASCAL VOC 1.1"). labelImg falla al dibujar con Python 3.10+.
 
-Copia `images/` y `xml/` a `~/amr_train/dataset/` en la NUC.
+**Reglas (iguales para todos si se reparte entre varias personas):**
+- Nombre de la clase exacto: `cilindro` (minúsculas, sin acentos).
+- Caja **ajustada** a lo visible de la pieza (incluida su tapa), sin sombra ni reflejo.
+- **Todas** las piezas visibles, también las tapadas o cortadas por el borde si se ve más
+  de la mitad (la caja, solo a lo visible).
+- Nada más lleva caja (marcas del piso, cinta, latas).
+- Las fotos `neg_*` no llevan caja. Ninguna otra foto se salta.
+
+**Repartir entre N personas** (en la NUC; por turnos, así cada quien recibe de todas las
+sesiones):
+```bash
+cd ~/amr_train/dataset && N=4 && i=0 && for f in images/*.jpg; do d=parts/p$((i % N + 1));     mkdir -p $d && cp "$f" $d/ && i=$((i + 1)); done && ls parts/*/ | head
+```
+Cada quien carga su `parts/pK` en makesense.ai, etiqueta y exporta "Actions → Export
+Annotations → VOC XML". Antes, que todos etiqueten las mismas 5 fotos y comparen: así se
+alinean los criterios.
+
+**Juntar y revisar:** todos los XML en `~/amr_train/dataset/xml/` y luego, en la NUC o en
+cualquier laptop con Python:
+```bash
+python3 voc_to_tfrecord.py --check --images ~/amr_train/dataset/images     --annotations ~/amr_train/dataset/xml --classes cilindro
+```
+**Pasa si dice `OK`.** Marca las fotos sin etiquetar (alguien se las saltó), las clases mal
+escritas, los XML sin foto y las cajas chicas o fuera de la imagen.
 
 ## E3. Imagen de Docker y modelo base (una vez)
 
@@ -90,12 +115,11 @@ tar xzf ssd_mobilenet_v2_coco_2018_03_29.tar.gz
 
 ```bash
 python3 /code/voc_to_tfrecord.py --images /work/dataset/images --annotations /work/dataset/xml \
-    --classes pieza_a,pieza_b --out /work/data --negatives
+    --classes cilindro --out /work/data --negatives
 ```
 
-**Esperado:** `train: N imágenes (k negativas), objetos {'pieza_a': ..., 'pieza_b': ...}` y
-lo mismo para val. **Si dice `clases ignoradas`:** hay nombres mal escritos en el
-etiquetado; corrígelos o agrégalos a `--classes`.
+**Esperado:** el mismo informe de `--check` con `OK` y luego `train: N imágenes, M cajas` y
+lo mismo para val. Si hay errores no convierte (corrígelos; `--force` los ignora).
 
 ## E5. Config
 
