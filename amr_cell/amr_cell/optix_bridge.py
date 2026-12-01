@@ -1,0 +1,507 @@
+"""optix_bridge: la celda (FactoryTalk Optix) manda al AMR por MQTT y el AMR le reporta.
+
+    ros2 launch amr_cell optix.launch.py                          # broker real de Optix
+    ros2 launch amr_cell optix.launch.py sim:=true                # broker local + optix_sim
+
+Contrato y rutina: CELL_CONTRACT.md (adaptado de celda_man/optix_bridge.py, que era de
+otro robot). Optix publica comandos en <prefijo>/comando (INICIAR, DETENER, ARMAR,
+IR_A + Zona, PIEZA_LISTA, MESA_LIBRE, ESTADO); el AMR publica <prefijo>/estado cada
+0.5 s (retenido, con LWT) y <prefijo>/pieza_entregada en cada entrega.
+
+La lógica vive en routine.Routine (pura, probada sin ROS). Este nodo:
+  - junta el estado del robot: /llc/status (paro, falla, enlace), /battery_state,
+    TF map -> base_footprint (pose y localización);
+  - ejecuta los pasos en un hilo, cancelables:
+      navegar   Nav2 navigate_to_pose a zonas.yaml; CARGA con dock_robot si hay dock
+      RECOGER   move_arm scan -> detect_object -> pick_object -> place_object TO_TRAY
+      DEJAR     pick_object FROM_TRAY -> place_object TO_POSE (drop_pose) -> stow
+    con navegacion_real / brazo_simulado en false/true se simulan con un tiempo;
+  - publica /mission/state para verlo desde ROS.
+Nunca publica velocidades. DETENER cancela la navegación y la acción del brazo.
+"""
+import math
+import queue
+import threading
+import time
+
+import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import DockRobot, NavigateToPose, UndockRobot
+from rclpy.action import ActionClient
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from sensor_msgs.msg import BatteryState
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from amr_cell import optix
+from amr_cell.mqtt_support import make_client
+from amr_cell.routine import Routine
+from amr_interfaces.action import MoveArm, PickObject, PlaceObject
+from amr_interfaces.msg import LlcStatus, MissionState
+from amr_interfaces.srv import DetectObject
+
+LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                     durability=DurabilityPolicy.TRANSIENT_LOCAL)
+STAGES = {
+    'YENDO_A_INICIO': MissionState.NAVIGATING_PICKUP,
+    'REGRESANDO_A_INICIO': MissionState.NAVIGATING_PICKUP,
+    'RECOGIENDO_PIEZA': MissionState.PICKING,
+    'YENDO_A_UR3': MissionState.NAVIGATING_DROPOFF,
+    'DEJANDO_PIEZA': MissionState.PLACING,
+    'YENDO_A_CARGA': MissionState.DOCKING,
+    'EN_CARGA': MissionState.WAITING_BATTERY,
+}
+
+
+class StepError(Exception):
+    pass
+
+
+class Step(object):
+    """Un paso en ejecución: su propio aviso de cancelación y la meta activa."""
+
+    def __init__(self, token):
+        self.token = token
+        self.cancel = threading.Event()
+        self.gh = None
+
+
+class Cancelled(Exception):
+    pass
+
+
+def yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class OptixBridge(Node):
+
+    def __init__(self):
+        super().__init__('optix_bridge')
+        d = self.declare_parameter
+        d('credentials_file', '~/.config/omrover/optix.env')   # '' = broker_host sin auth
+        d('broker_host', '127.0.0.1')
+        d('broker_port', 18883)
+        d('topic_prefix', 'amr')
+        d('client_id', 'NUC_AMR_OMROVER')
+        d('navegacion_real', False)
+        d('brazo_simulado', True)
+        d('t_sim_nav_s', 6.0)
+        d('t_sim_brazo_s', 4.0)
+        d('zonas_archivo', '~/maps/zonas.yaml')
+        d('map_frame', 'map')
+        d('base_frame', 'base_footprint')
+        d('loc_max_age_s', 2.0)
+        d('carga_dock_id', '')               # '' = solo navegar a CARGA
+        d('dock_type', 'dummy_dock')
+        d('nav_timeout_s', 180.0)
+        d('piece_class', '')                 # target de detect_object ('' = cualquiera)
+        d('min_confidence', 0.5)
+        d('detect_timeout_s', 5.0)
+        d('scan_settle_s', 1.0)
+        d('carry', 'tray')                   # tray | gripper
+        d('drop_pose', [0.50, 0.0, 0.55])    # base_footprint, al llegar a UR3
+        d('arm_speed', 0.5)
+        d('arm_timeout_s', 120.0)
+        d('battery_low_v', 21.0)
+        d('battery_critical_v', 19.8)
+        d('status_stale_s', 3.0)
+        p = lambda n: self.get_parameter(n).value  # noqa: E731
+        self.p = p
+
+        self.routine = Routine()
+        self.zones = optix.read_zones(p('zonas_archivo'))
+        self.topics = optix.topics(p('topic_prefix'))
+        self.lock = threading.Lock()
+        self.llc = None
+        self.t_llc = None
+        self.batt = None
+        self.t_batt = None
+        self.pose = (0.0, 0.0, 0.0)
+        self.loc_ok = False
+        self.docked = False
+
+        cb = ReentrantCallbackGroup()
+        self.create_subscription(LlcStatus, 'llc/status', self.on_llc, LATCHED, callback_group=cb)
+        self.create_subscription(BatteryState, 'battery_state', self.on_batt, LATCHED,
+                                 callback_group=cb)
+        self.tf = Buffer(cache_time=Duration(seconds=10.0))
+        self.tf_listener = TransformListener(self.tf, self, spin_thread=True)
+        self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
+        self.dock = ActionClient(self, DockRobot, 'dock_robot', callback_group=cb)
+        self.undock = ActionClient(self, UndockRobot, 'undock_robot', callback_group=cb)
+        self.move = ActionClient(self, MoveArm, 'move_arm', callback_group=cb)
+        self.pick = ActionClient(self, PickObject, 'pick_object', callback_group=cb)
+        self.place = ActionClient(self, PlaceObject, 'place_object', callback_group=cb)
+        self.detect = self.create_client(DetectObject, 'detect_object', callback_group=cb)
+        self.mission_pub = self.create_publisher(MissionState, 'mission/state', LATCHED)
+
+        # Pasos: cada uno en su hilo con su Step; el token descarta resultados de pasos
+        # cancelados o reemplazados.
+        self.token = 0
+        self.current = None
+        self.tls = threading.local()
+        self.results = queue.Queue()
+        self.inbox = queue.Queue()
+
+        self.mqtt = self.connect_mqtt()
+        timers = MutuallyExclusiveCallbackGroup()   # la rutina la tocan solo estos dos
+        self.create_timer(0.1, self.cycle, callback_group=timers)
+        self.create_timer(0.5, self.publish_state, callback_group=timers)
+        sim = [n for n, on in (('navegación', not p('navegacion_real')),
+                               ('brazo', p('brazo_simulado'))) if on]
+        self.get_logger().info(
+            f'optix_bridge: {self.topics["comando"]} <- Optix; SIMULADO: '
+            f'{", ".join(sim) or "nada"}; zonas con coordenadas: '
+            f'{", ".join(sorted(self.zones)) or "ninguna"}')
+
+    # ------------------------------------------------------------------ MQTT
+
+    def connect_mqtt(self):
+        p = self.p
+        if p('credentials_file'):
+            host, port, user, password = optix.read_credentials(p('credentials_file'))
+        else:
+            host, port, user, password = p('broker_host'), int(p('broker_port')), '', ''
+        client = make_client(p('client_id'),
+                             will=(self.topics['estado'], optix.payload({'Conectado': False}),
+                                   1, True),
+                             username=user, password=password)
+        client.on_connect = self.on_connect
+        client.on_disconnect = self.on_disconnect
+        client.on_message = lambda c, u, m: self.inbox.put(bytes(m.payload))
+        client.connect_async(host, port, 30)
+        client.loop_start()
+        self.get_logger().info(f'broker de la celda: {host}:{port}')
+        return client
+
+    def on_connect(self, client, userdata, flags, rc):
+        if rc == 0:
+            client.subscribe(self.topics['comando'], qos=1)
+            self.get_logger().info('conectado al broker de Optix')
+        else:
+            self.get_logger().error(f'el broker de Optix rechazó la conexión: rc={rc}')
+
+    def on_disconnect(self, client, userdata, rc):
+        if rc != 0:
+            self.get_logger().warning(f'desconectado de Optix (rc={rc}); reintentando')
+
+    # ------------------------------------------------------------------ estado del robot
+
+    def on_llc(self, msg):
+        with self.lock:
+            self.llc, self.t_llc = msg, time.monotonic()
+
+    def on_batt(self, msg):
+        with self.lock:
+            self.batt, self.t_batt = msg, time.monotonic()
+
+    def fresh(self, t):
+        return t is not None and time.monotonic() - t <= float(self.p('status_stale_s'))
+
+    def robot(self):
+        """(paro, falla, razón de bloqueo, nivel de batería, %, modo) con lo último recibido."""
+        with self.lock:
+            llc, t_llc, batt, t_batt = self.llc, self.t_llc, self.batt, self.t_batt
+        estop, fault, blocked, modo = None, False, 'sin estado del MCU', 'DESCONOCIDO'
+        if llc is not None and self.fresh(t_llc):
+            estop = bool(llc.estop)
+            fault = llc.state == 'fault' or not llc.link_live
+            if estop:
+                blocked, modo = 'paro de emergencia activo', 'BLOQUEADO'
+            elif fault:
+                blocked, modo = 'falla o sin enlace con el MCU', 'FALLA'
+            else:
+                blocked, modo = None, 'ARMADO'
+        level, pct = 'SIN_DATO', -1
+        if batt is not None and self.fresh(t_batt):
+            level = optix.battery_level(batt.voltage, float(self.p('battery_low_v')),
+                                        float(self.p('battery_critical_v')))
+            if math.isfinite(batt.percentage):
+                pct = int(round(batt.percentage * 100.0))
+        return estop, fault, blocked, level, pct, modo
+
+    def update_pose(self):
+        """Pose en map si la localización está viva; si no, la última conocida."""
+        for frame in (self.p('map_frame'), 'odom'):
+            try:
+                tf = self.tf.lookup_transform(frame, self.p('base_frame'), Time())
+            except TransformException:
+                continue
+            t, q = tf.transform.translation, tf.transform.rotation
+            self.pose = (round(t.x, 2), round(t.y, 2), round(math.degrees(yaw_of(q)), 1))
+            age = (self.get_clock().now() - Time.from_msg(tf.header.stamp)).nanoseconds * 1e-9
+            self.loc_ok = frame == self.p('map_frame') and age <= float(self.p('loc_max_age_s'))
+            return
+        self.loc_ok = False
+
+    # ------------------------------------------------------------------ ciclo
+
+    def cycle(self):
+        estop, fault, blocked, level, _, _ = self.robot()
+        self.update_pose()
+        acts = []
+        while True:
+            try:
+                raw = self.inbox.get_nowait()
+            except queue.Empty:
+                break
+            if len(raw) > optix.MAX_PAYLOAD:
+                self.routine.say('Comando ignorado: mensaje demasiado grande')
+                continue
+            cmd, zone = optix.command(optix.read(raw))
+            if not cmd:
+                continue                       # Optix puede mandar otros tags
+            self.get_logger().info(f'Optix: {cmd} {zone}'.strip())
+            acts += self.routine.command(cmd, zone, blocked=blocked, battery=level,
+                                         zone_ok=self.zone_ok)
+        while True:
+            try:
+                token, ok, detail = self.results.get_nowait()
+            except queue.Empty:
+                break
+            if token == self.token:
+                acts += self.routine.step_done(ok, detail)
+        loc = self.loc_ok if self.p('navegacion_real') else True
+        acts += self.routine.tick(estop, fault, loc, level)
+        self.apply(acts)
+        if self.routine.changed:
+            self.publish_state()
+
+    def zone_ok(self, zone):
+        if not self.p('navegacion_real'):
+            return True
+        if zone == 'CARGA' and self.p('carga_dock_id'):
+            return True
+        return zone in self.zones
+
+    def apply(self, acts):
+        for a in acts:
+            if a[0] == 'cancel':
+                self.cancel_step()
+            elif a[0] == 'nav':
+                self.start_step(self.do_nav, a[1])
+            elif a[0] == 'arm':
+                self.start_step(self.do_arm, a[1])
+            elif a[0] == 'piece':
+                self.mqtt.publish(self.topics['pieza'], optix.payload({'PiezaEntregada': a[1]}),
+                                  qos=1)
+
+    # ------------------------------------------------------------------ salida a Optix
+
+    def publish_state(self):
+        estop, _, _, level, pct, modo = self.robot()
+        r = self.routine
+        tags = {
+            'Conectado': True,
+            'Modo': modo,
+            'EnMovimiento': r.busy(),
+            'Paro': True if estop is None else estop,
+            'LocalizacionOK': bool(self.loc_ok),
+            'BateriaPct': pct,
+            'BateriaNivel': level,
+            'X': self.pose[0],
+            'Y': self.pose[1],
+            'Yaw': self.pose[2],
+            'ZonaActual': r.zona_tag(),
+            'Rutina': r.rutina,
+            'Paso': r.paso,
+            'Ciclos': r.ciclos,
+            'Respuesta': r.respuesta,
+        }
+        self.mqtt.publish(self.topics['estado'], optix.payload(tags), qos=0, retain=True)
+        if r.changed:
+            self.get_logger().info(f'{r.rutina} {r.paso} {r.zona_tag()}: {r.respuesta}')
+            m = MissionState()
+            m.header.stamp = self.get_clock().now().to_msg()
+            m.mission_id = 'celda'
+            m.stage = STAGES.get(r.paso, MissionState.IDLE)
+            m.stage_name = r.paso
+            m.detail = r.respuesta
+            self.mission_pub.publish(m)
+            r.changed = False
+
+    # ------------------------------------------------------------------ pasos (hilo)
+
+    def start_step(self, fn, arg):
+        self.token += 1
+        st = Step(self.token)
+        self.current = st
+        threading.Thread(target=self.run_step, args=(fn, arg, st), daemon=True).start()
+
+    def run_step(self, fn, arg, st):
+        self.tls.step = st
+        try:
+            fn(arg)
+            result = (st.token, True, '')
+        except Cancelled:
+            return
+        except StepError as e:
+            result = (st.token, False, str(e))
+        except Exception as e:  # noqa: BLE001 - un error del paso no tumba el nodo
+            result = (st.token, False, f'{type(e).__name__}: {e}')
+        self.results.put(result)
+
+    def cancel_step(self):
+        st, self.current = self.current, None
+        self.token += 1
+        if st is not None:
+            st.cancel.set()
+            gh = st.gh
+            if gh is not None:
+                gh.cancel_goal_async()
+
+    def check_cancel(self):
+        if self.tls.step.cancel.is_set():
+            raise Cancelled()
+
+    def sleep(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.check_cancel()
+            time.sleep(0.05)
+
+    def wait(self, fut, timeout, what):
+        end = time.monotonic() + timeout
+        while not fut.done():
+            self.check_cancel()
+            if time.monotonic() > end:
+                raise StepError(f'{what}: sin respuesta en {timeout:.0f} s')
+            time.sleep(0.02)
+        return fut.result()
+
+    def action(self, client, goal, what, timeout):
+        if not client.wait_for_server(timeout_sec=5.0):
+            raise StepError(f'sin la acción {what}')
+        gh = self.wait(client.send_goal_async(goal), 10.0, what)
+        if gh is None or not gh.accepted:
+            raise StepError(f'{what}: meta rechazada')
+        st = self.tls.step
+        st.gh = gh
+        if st.cancel.is_set():                 # se canceló mientras se aceptaba
+            gh.cancel_goal_async()
+            raise Cancelled()
+        try:
+            res = self.wait(gh.get_result_async(), timeout, what)
+        finally:
+            st.gh = None
+        self.check_cancel()
+        return res
+
+    def arm_action(self, client, goal, what):
+        res = self.action(client, goal, what, float(self.p('arm_timeout_s'))).result
+        if not res.success:
+            raise StepError(f'{what}: {res.message}')
+
+    def named(self, pose):
+        self.arm_action(self.move, MoveArm.Goal(mode=MoveArm.Goal.NAMED, named_pose=pose,
+                                                velocity_scale=float(self.p('arm_speed'))),
+                        f'move_arm {pose}')
+
+    def do_nav(self, zone):
+        if not self.p('navegacion_real'):
+            self.sleep(float(self.p('t_sim_nav_s')))
+            return
+        if self.docked and zone != 'CARGA':
+            res = self.action(self.undock, UndockRobot.Goal(dock_type=self.p('dock_type')),
+                              'desacople', 60.0)
+            if not res.result.success:
+                raise StepError(f'no pude desacoplar (error {res.result.error_code})')
+            self.docked = False
+        if zone == 'CARGA' and self.p('carga_dock_id'):
+            goal = DockRobot.Goal(use_dock_id=True, dock_id=self.p('carga_dock_id'),
+                                  navigate_to_staging_pose=True)
+            res = self.action(self.dock, goal, 'acople', float(self.p('nav_timeout_s')))
+            if not res.result.success:
+                raise StepError(f'no pude acoplar en CARGA (error {res.result.error_code})')
+            self.docked = True
+            return
+        if zone not in self.zones:
+            raise StepError(f'{zone}: sin coordenadas en zonas.yaml')
+        x, y, yaw = self.zones[zone]
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = self.p('map_frame')
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        self.get_logger().info(f'Nav2 -> {zone} ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
+        res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')))
+        if res.status != GoalStatus.STATUS_SUCCEEDED:
+            raise StepError(f'Nav2 no pudo llegar a {zone} (estado {res.status})')
+
+    def do_arm(self, task):
+        if self.p('brazo_simulado'):
+            self.sleep(float(self.p('t_sim_brazo_s')))
+            return
+        tray = self.p('carry') == 'tray'
+        if task == 'RECOGER':
+            self.named('scan')
+            self.sleep(float(self.p('scan_settle_s')))
+            if not self.detect.wait_for_service(timeout_sec=5.0):
+                raise StepError('sin el servicio detect_object (¿perception.launch?)')
+            req = DetectObject.Request(target_class=self.p('piece_class'),
+                                       min_confidence=float(self.p('min_confidence')),
+                                       timeout_s=float(self.p('detect_timeout_s')))
+            det = self.wait(self.detect.call_async(req),
+                            float(self.p('detect_timeout_s')) + 5.0, 'detect_object')
+            if det is None or not det.success:
+                raise StepError(f'no vi la pieza: {det.message if det else "sin respuesta"}')
+            cls = det.detection.results[0].hypothesis.class_id if det.detection.results \
+                else self.p('piece_class')
+            self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_POSE,
+                                                       object_pose=det.pose, object_class=cls),
+                            'pick_object')
+            if tray:
+                self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_TRAY),
+                                'place_object (bandeja)')
+                self.named('stow')
+            return
+        if tray:
+            self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_TRAY),
+                            'pick_object (bandeja)')
+        pose = PoseStamped()
+        pose.header.frame_id = self.p('base_frame')
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = \
+            (float(v) for v in self.p('drop_pose'))
+        pose.pose.orientation.w = 1.0
+        self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_POSE,
+                                                     place_pose=pose), 'place_object (UR3)')
+        self.named('stow')
+
+    # ------------------------------------------------------------------ cierre
+
+    def close(self):
+        self.cancel_step()
+        try:
+            info = self.mqtt.publish(self.topics['estado'], optix.payload({'Conectado': False}),
+                                     qos=1, retain=True)
+            info.wait_for_publish(timeout=1.0)
+        except (RuntimeError, ValueError):
+            pass
+        self.mqtt.loop_stop()
+        self.mqtt.disconnect()
+
+
+def main():
+    rclpy.init()
+    node = OptixBridge()
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(node)
+    try:
+        ex.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.close()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

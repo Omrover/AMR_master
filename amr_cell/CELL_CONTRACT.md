@@ -1,77 +1,96 @@
-# Contrato MQTT robot ↔ celda (PLC) — BORRADOR v1
+# Contrato con la celda (FactoryTalk Optix) por MQTT
 
-Estado: **propuesta para revisar con el equipo del PLC**. Las secciones marcadas
-como *abierto* están por definir. El lado del robot (`amr_cell`) ya implementa
-este borrador y trae un PLC simulado (`cell_sim`) para probar la misión sin la celda.
+Optix, el HMI de la celda con el PLC y el UR3, **manda** al AMR: arranca y detiene la
+rutina, lo manda a una zona y le avisa cuándo hay pieza y cuándo está libre la mesa
+del UR3. El AMR le **reporta** su estado cada 0.5 s y cada pieza que entrega.
+Adaptado del `optix_bridge.py` de referencia de la celda (`celda_man/`).
 
-## Flujo
+## Broker y credenciales
+
+- **Broker:** el de Optix, no el interno del robot. Solo se usan los tópicos `amr/...`.
+- **Credenciales:** en `~/.config/omrover/optix.env`, con permisos 600. Sin ese archivo el
+  nodo no arranca. Es un archivo `KEY=VALUE`:
 
 ```
-robot                                   PLC
-  │  (lee plc/status = ready, retenido)  │
-  │── robot/placed {seq, piece} ────────►│   el robot ya soltó la pieza y se retiró
-  │◄──────────────── plc/ack {seq, ok} ──│   recibido: el PLC va a mover su brazo
-  │◄──────────── plc/status = busy ──────│
-  │◄─────────────── plc/done {seq, ok} ──│   (opcional) el brazo del PLC tomó la pieza
-  │◄──────────── plc/status = ready ─────│
+OPTIX_MQTT_HOST=10.43.63.241
+OPTIX_MQTT_PORT=1884
+OPTIX_MQTT_USER=amr
+OPTIX_MQTT_PASS=...
 ```
 
-El robot publica `placed` **después** de abrir el gripper y retirar el brazo de
-la zona de la celda: el PLC puede mover su brazo en cuanto lo recibe.
+Para probar sin Optix se usa `sim:=true`: el broker local del robot (127.0.0.1:18883),
+sin usuario.
 
-## Topics
+## Formato (fijo, el de Optix)
 
-Prefijo: `omrover/cell/<cell_id>` (por defecto `cell_id = st1`). Todo en JSON UTF-8,
-objetos planos (sin anidar) para que sea fácil de armar y leer en el PLC. Campos
-desconocidos se ignoran. `v` es la versión del contrato (1).
-
-| Topic | Dir | QoS | Retain | Payload |
-|---|---|---|---|---|
-| `…/robot/placed` | robot → PLC | 1 | no | `{"v":1,"robot":"mm01","seq":1764000123,"piece":"pieza_a","t_ms":1764000123456}` |
-| `…/robot/status` | robot → PLC | 1 | **sí** | `{"v":1,"robot":"mm01","state":"online"}`; LWT `{"v":1,"robot":"mm01","state":"offline"}` |
-| `…/plc/ack` | PLC → robot | 1 | no | `{"v":1,"seq":1764000123,"result":"ok"}` o `"result":"rejected","msg":"estación ocupada"` |
-| `…/plc/done` | PLC → robot | 1 | no | `{"v":1,"seq":1764000123,"result":"ok"}` o `"result":"error","msg":"..."` |
-| `…/plc/status` | PLC → robot | 1 | **sí** | `{"v":1,"state":"ready"}` (`ready` / `busy` / `fault`); LWT `{"v":1,"state":"offline"}` |
-
-## Reglas
-
-- **seq**: entero de 32 bits sin signo. El robot lo inicia con los segundos Unix al
-  arrancar y lo incrementa en cada pieza, así no repite números tras reiniciarse.
-- **Reintentos**: si no llega `plc/ack` con el mismo `seq` en `ack_timeout` (3 s), el
-  robot reenvía el **mismo** `placed` (mismo `seq`) hasta `ack_retries` veces (3).
-  El PLC debe **deduplicar por seq**: si recibe un `seq` que ya procesó, reenvía el
-  ack y no repite el movimiento.
-- **ready**: el robot no publica `placed` si `plc/status` no es `ready`. Espera hasta
-  `ready_timeout` (10 s) y si no, falla con `NOT_READY` (la misión decide qué hacer).
-- `rejected` en el ack: el PLC no moverá su brazo; el robot no reintenta y reporta
-  `REJECTED`.
-- `plc/status` y `robot/status` van retenidos con LWT, así cada lado sabe al conectarse
-  si el otro está vivo. Ningún otro mensaje va retenido (un `placed` retenido se
-  reprocesaría al reconectar).
-
-## Lado ROS (amr_cell)
-
-- Acción `cell/notify_placed` (`amr_interfaces/action/NotifyCell`): `piece`, `wait_done`,
-  `timeout_s` → `success`, `error_code`, `message`, `seq`.
-- Topic `cell/status` (`amr_interfaces/msg/CellStatus`, transient local).
-
-```bash
-ros2 launch amr_cell cell.launch.py broker_host:=<ip> cell_id:=st1          # robot
-ros2 launch amr_cell cell.launch.py sim:=true                                # + PLC simulado
-ros2 action send_goal /cell/notify_placed amr_interfaces/action/NotifyCell "{piece: pieza_a, wait_done: true}" --feedback
+```json
+{"Timestamp": "2026-12-01T09:30:00-06:00",
+ "Records": [{"TagName": "Comando", "Value": "IR_A"}, {"TagName": "Zona", "Value": "UR3"}]}
 ```
 
-## Abierto (definir con el equipo del PLC)
+`TagName` puede venir con ruta (`Model/AMR/Comando`): se usa el último tramo. Un payload
+que no es JSON se toma como el comando en texto plano.
 
-1. **Broker**: ¿lo pone el PLC/la celda o usamos el Mosquitto de la NUC? ¿IP, puerto,
-   usuario/contraseña o TLS? ¿En qué red está el PLC (la NUC tiene Wi-Fi y eno1 al Tlaloc)?
-2. **Formato**: ¿el PLC puede armar/leer JSON (p. ej. Siemens LMQTT + JSON, Node-RED de
-   gateway) o prefiere texto plano o valores sueltos por topic?
-3. **Identificadores**: `cell_id`, nombres de pieza y si hay varias posiciones de
-   colocación (`slot`).
-4. **done**: ¿el PLC avisa cuando terminó? ¿El robot debe esperarlo antes de irse o de
-   traer la siguiente pieza?
-5. **Tiempos**: ack, done y qué hacer si el PLC no responde (reintentar, abortar,
-   avisar a un operador).
-6. ¿Hay algo que el PLC deba mandarle al robot además de esto (p. ej. "pieza lista
-   para recoger" en otra estación)?
+## Tópicos
+
+| Tópico | Dirección | QoS / retain | Tags |
+|---|---|---|---|
+| `amr/comando` | Optix → AMR | 1 | `Comando`, `Zona` (solo en `IR_A`) |
+| `amr/estado` | AMR → Optix | 0, **retenido**, cada 0.5 s y en cada cambio; LWT `{Conectado: false}` retenido | ver abajo |
+| `amr/pieza_entregada` | AMR → Optix | 1 | `PiezaEntregada` = número de ciclo |
+
+**Tags de `amr/estado`:**
+
+| Tag | Valor |
+|---|---|
+| `Conectado` | true; el LWT lo pone en false si el nodo se cae |
+| `Modo` | `ARMADO` (puede moverse), `BLOQUEADO` (paro), `FALLA` (falla o sin enlace con el MCU), `DESCONOCIDO` (sin `/llc/status`) |
+| `EnMovimiento` | true mientras navega o el brazo trabaja |
+| `Paro` | e-stop activo; true si no hay dato |
+| `LocalizacionOK` | TF `map → base_footprint` con menos de 2 s |
+| `BateriaPct`, `BateriaNivel` | % (−1 sin dato); `OK`, `BAJA` (≤ 21.0 V), `CRITICA` (≤ 19.8 V), `SIN_DATO` |
+| `X`, `Y`, `Yaw` | Pose en `map` (m, m, °); si no hay mapa, en `odom` |
+| `ZonaActual` | `INICIO`, `UR3`, `CARGA`, `EN_CAMINO`, `RETORNO` |
+| `Rutina` | `DETENIDA`, `EJECUTANDO`, `TERMINANDO` (batería baja, termina la entrega), `A_CARGA` |
+| `Paso` | `RECOGIENDO_PIEZA`, `YENDO_A_UR3`, `ESPERANDO_MESA`, `DEJANDO_PIEZA`, `REGRESANDO_A_INICIO`, `ESPERANDO_PIEZA`, `YENDO_A_CARGA`, `EN_CARGA`, `EN_<ZONA>`, `NINGUNO` |
+| `Ciclos` | Piezas entregadas desde que arrancó el nodo |
+| `Respuesta` | Texto de la última respuesta o evento (`INICIAR: OK`, `Rutina DETENIDA: ...`) |
+
+## Comandos
+
+| Comando | Efecto |
+|---|---|
+| `INICIAR` | Arranca la rutina. Se rechaza con batería BAJA/CRÍTICA o si el robot está bloqueado (paro, falla) |
+| `DETENER` | Cancela la navegación y la acción del brazo; rutina `DETENIDA` |
+| `ARMAR` | Responde si el robot puede moverse (en este robot no hay un "gate" que armar) |
+| `IR_A` + `Zona` | Va a `INICIO`, `UR3` o `CARGA` fuera de la rutina. Se rechaza con la rutina en curso |
+| `PIEZA_LISTA` | Hay pieza nueva en INICIO |
+| `MESA_LIBRE` | El UR3 ya vació su mesa |
+| `ESTADO` | Solo responde (fuerza una publicación de estado) |
+
+## Rutina (una pieza por ciclo)
+
+```
+INICIO: recoger pieza → ir a UR3 → (esperar MESA_LIBRE si la mesa está ocupada) → dejar pieza
+  → publicar PiezaEntregada → regresar a INICIO → (esperar PIEZA_LISTA) → ...
+```
+
+- **Al arrancar** se supone que ya hay pieza en INICIO y que la mesa del UR3 está vacía.
+- **Batería BAJA:** termina la entrega en curso y se va a CARGA.
+- **Batería CRÍTICA:** deja de navegar a donde iba y se va a CARGA (no interrumpe el brazo).
+- **Paro, falla del MCU, sin `/llc/status` o localización perdida:** la rutina se DETIENE;
+  hay que mandar `INICIAR` otra vez. Si llevaba la pieza a bordo, sigue a UR3.
+
+**Pasos con el robot real** (`navegacion_real: true`, `brazo_simulado: false`):
+- **Recoger:** `move_arm scan` → `detect_object` (`piece_class`) → `pick_object FROM_POSE` →
+  `place_object TO_TRAY` → `stow`.
+- **Dejar:** `pick_object FROM_TRAY` → `place_object TO_POSE` en `drop_pose` (relativa al robot
+  al llegar a UR3) → `stow`.
+- **Navegar:** Nav2 a la zona de `zonas.yaml`. A CARGA, con `carga_dock_id`, acopla con
+  opennav_docking y desacopla al salir.
+
+## Seguridad
+- **Velocidades:** el nodo nunca publica velocidades. Detener = cancelar las metas de Nav2 y del brazo.
+- **Paro físico:** se libera solo al soltar el botón, pero la rutina no se reanuda: Optix
+  tiene que mandar `INICIAR`. Además, el MCU no mueve la base hasta recibir un `cmd/vel` en
+  cero tras liberar.

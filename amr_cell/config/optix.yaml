@@ -1,0 +1,38 @@
+# Celda con FactoryTalk Optix (CELL_CONTRACT.md). Arrancar simulado y pasar a real por
+# partes: primero navegacion_real (zonas medidas en el mapa), luego brazo_simulado: false.
+optix_bridge:
+  ros__parameters:
+    # Broker de Optix: archivo con OPTIX_MQTT_HOST/PORT/USER/PASS (permisos 600).
+    # '' = broker_host/broker_port sin usuario (el broker local, para pruebas).
+    credentials_file: ~/.config/omrover/optix.env
+    broker_host: 127.0.0.1
+    broker_port: 18883
+    topic_prefix: amr
+    client_id: NUC_AMR_OMROVER
+
+    navegacion_real: false          # false: cada traslado se simula (el robot no se mueve)
+    brazo_simulado: true            # true: recoger/dejar se simulan
+    t_sim_nav_s: 6.0
+    t_sim_brazo_s: 4.0
+    zonas_archivo: ~/maps/zonas.yaml   # INICIO, UR3, CARGA en el frame map (config/zonas.yaml)
+    map_frame: map
+    base_frame: base_footprint
+    loc_max_age_s: 2.0              # TF map -> base_footprint más vieja = localización inválida
+    carga_dock_id: ''               # 'home_dock' para acoplar en CARGA con opennav_docking
+    dock_type: dummy_dock
+    nav_timeout_s: 180.0
+
+    # Brazo real: RECOGER = scan -> detect_object -> pick_object -> bandeja;
+    # DEJAR = bandeja -> place_object en drop_pose (base_footprint, al llegar a UR3).
+    piece_class: ''                 # 'tag:1', 'pieza_a'... '' = cualquiera
+    min_confidence: 0.5
+    detect_timeout_s: 5.0
+    scan_settle_s: 1.0
+    carry: tray                     # tray | gripper
+    drop_pose: [0.50, 0.0, 0.55]
+    arm_speed: 0.5
+    arm_timeout_s: 120.0
+
+    battery_low_v: 21.0             # 6S: BAJA -> termina la entrega y va a CARGA
+    battery_critical_v: 19.8        # CRITICA -> deja de navegar y va a CARGA
+    status_stale_s: 3.0             # /llc/status llega a 2 Hz
