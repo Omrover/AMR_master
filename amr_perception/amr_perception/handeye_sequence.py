@@ -1,8 +1,12 @@
 """Recorre poses alrededor de una pose central con el tablero a la vista y captura.
 
     ros2 run amr_perception handeye_sequence                 # alrededor de scan
-    ros2 run amr_perception handeye_sequence --center 3.1416 0.733 -0.524 -0.175 --scale 0.7
+    ros2 run amr_perception handeye_sequence --center 3.1416 1.0472 -0.9076 0.1745 --scale 0.7
     ros2 run amr_perception handeye_sequence --dry-run       # solo imprime las poses
+
+Sin --center usa la pose `scan` de arm_server.yaml (el instalado de amr_arm_control):
+si cambias scan, la calibración se centra sola en la nueva. Calibra alrededor de la pose
+de trabajo: el error del brazo (~1°) crece al alejarse de ella.
 
 Necesita arm_server (move_arm, que revisa colisiones con MoveIt) y handeye corriendo.
 Mueve q1 (giro alrededor de la vertical) y q2/q3/q4 (giro alrededor del eje
@@ -12,6 +16,7 @@ tablero no se ve, la salta y sigue. Al final llama a solve.
 """
 import argparse
 import math
+import os
 import sys
 import time
 
@@ -22,7 +27,7 @@ from std_srvs.srv import Trigger
 
 from amr_interfaces.action import MoveArm
 
-SCAN = [math.pi, 0.733, -0.524, -0.175]
+SCAN = [math.pi, 1.0472, -0.9076, 0.1745]   # respaldo si no se encuentra arm_server.yaml
 
 # (dq1, dq2, dq3, dq4) en rad, antes de multiplicar por --scale.
 OFFSETS = [
@@ -35,6 +40,20 @@ OFFSETS = [
     (0.15, 0.1, 0.0, -0.15), (-0.15, -0.08, 0.0, 0.15),
     (0.1, 0.08, 0.12, -0.2), (-0.1, -0.06, -0.1, 0.2),
 ]
+
+
+def scan_from_config():
+    """(q de `scan` en el arm_server.yaml instalado, ruta) o (SCAN, None)."""
+    try:
+        import yaml
+        from ament_index_python.packages import get_package_share_directory
+        path = os.path.join(get_package_share_directory('amr_arm_control'), 'config',
+                            'arm_server.yaml')
+        with open(path, encoding='utf-8') as f:
+            q = yaml.safe_load(f)['arm_server']['ros__parameters']['poses']['scan']
+        return [float(v) for v in q], path
+    except Exception:  # noqa: BLE001 - sin el paquete o sin la pose: el valor fijo
+        return list(SCAN), None
 
 
 def poses(center, scale):
@@ -78,13 +97,18 @@ class Sequence(Node):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--center', type=float, nargs=4, default=SCAN, metavar='Q')
+    ap.add_argument('--center', type=float, nargs=4, default=None, metavar='Q',
+                    help='pose central (rad); por defecto `scan` de arm_server.yaml')
     ap.add_argument('--scale', type=float, default=1.0,
                     help='multiplica los desplazamientos (menos de 1 si el tablero se sale)')
     ap.add_argument('--speed', type=float, default=0.3)
     ap.add_argument('--settle', type=float, default=1.5, help='s de espera antes de capturar')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
+    if args.center is None:
+        args.center, path = scan_from_config()
+        print(f'centro: scan de {path or "valor fijo (no encontré arm_server.yaml)"} = '
+              f'{[round(v, 3) for v in args.center]}', flush=True)
     plan = poses(args.center, args.scale)
     if args.dry_run:
         for i, q in enumerate(plan, 1):
