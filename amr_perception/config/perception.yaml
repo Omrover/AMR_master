@@ -31,7 +31,7 @@ object_localizer:
     box_shrink: 0.5
     max_depth_dt: 0.1
     tag_family: 36h11
-    tag_size: 0.04
+    tag_size: 0.038                  # m, lado del cuadro negro medido (solo respaldo PnP)
     # Superficie vista -> punto de agarre. La cámara ve la cara de la pieza; para
     # agarrarla por la mitad hay que meterse medio fondo: ray_offset (m, horizontal, en
     # la dirección en que la cámara la ve) y/o center_offset ([x, y, z] fijo en

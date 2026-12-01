@@ -100,11 +100,17 @@
 
   <!-- ===================== Cámara eye-in-hand (Orbbec DaBai DCW) ===================== -->
   <!-- camera_mount_link = link_camera del CAD en arm_link_4. camera_link (REP-103,
-       x = eje óptico) se supone mirando hacia donde apuntan los dedos (z del CAD):
-       verificar en RViz con la malla; la pose real sale de la calibración hand-eye. -->
+       x = eje óptico, z = arriba de la imagen) mira hacia donde apuntan los dedos.
+       La pose real sale de la calibración hand-eye (C3), que reescribe
+       camera_mount_xyz/rpy.
+       OJO: en arm_link_4, z es el eje de las juntas 2-4 (normal al plano del brazo):
+       cambiar la z de camera_mount_xyz mueve la cámara de LADO, no hacia arriba.
+       "Arriba del gripper" en arm_link_4 es la dirección (-0.363, 0.932, 0). -->
   <xacro:property name="camera_mount_xyz" value="-0.10219 -0.0029905 0.000795"/>
-  <xacro:property name="camera_mount_rpy" value="0.34 -1.5708 0"/>
-  <xacro:property name="camera_link_rpy" value="0 ${-pi/2} 0"/>
+  <xacro:property name="camera_mount_rpy" value="0.34 -1.5708 0"/> <!-- CAD: 19.5° -90° 0° -->
+  <!-- Roll de -90° sobre el eje óptico (2026-11-30, C2): con 0 la nube salía girada 90°
+       (la derecha de la imagen caía hacia el piso). -->
+  <xacro:property name="camera_link_rpy" value="${-pi/2} ${-pi/2} 0"/>
 
   <!-- ===================== Bandeja de carga ===================== -->
   <xacro:property name="tray_x" value="-0.12"/>              <!-- TBD -->
