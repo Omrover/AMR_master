@@ -42,10 +42,22 @@ object_localizer:
     ray_offset: 0.04
     center_offset: [0.0, -0.01, 0.0]
     # Filtro por tamaño (source detections): ancho y alto VISTOS de la caja, en m; 0 = sin
-    # límite. Para el cilindro: pon size_min/size_max = 0, mira en ~/debug_image los cm que
-    # mide la caja verde del cilindro desde scan y deja ~±40 %.
-    size_min: [0.0, 0.0]
-    size_max: [0.0, 0.0]
+    # límite. Se mide en ~/debug_image (cm de la caja verde) y se deja ~±40 %.
+    # Cilindro (1 dic): 3x7 cm en la cruz, 4x8 de cerca, 5x8 muy cerca. Con otra pieza o
+    # con el modelo VOC de prueba (bottle), volver a medir o poner 0.
+    size_min: [0.02, 0.045]
+    size_max: [0.07, 0.115]
+    # Respaldo cuando la caja no tiene profundidad (pieza brillante; desde scan la cámara
+    # ve la mesa casi de lado y la mesa tampoco da profundidad): pie de la caja ∩ plano
+    # z = table_z (base_footprint). table_z 0 = estimarla de la profundidad de la mitad de
+    # abajo; si la mesa sale en negro, poner la medida. object_height = alto real de la
+    # pieza (el punto queda a media altura); 0 = sin respaldo. En debug: amarillo [plano].
+    # Cilindro (1 dic): 28.5 x 69 mm. Mesa: 572 mm con cinta desde el piso, pero la
+    # profundidad la pone a ~0.636 en base_footprint; se deja table_z 0 (estimada, en el
+    # mismo frame que el brazo) hasta aclarar esos ~6 cm.
+    plane_fallback: true
+    table_z: 0.0
+    object_height: 0.069
     continuous: false
     max_rate_hz: 5.0
 
@@ -57,7 +69,9 @@ detector:
     backend: ncs
     image_topic: /camera/color/image_raw
     detections_topic: detections
-    conf_threshold: 0.5
+    # Modelo piezas (cilindro, 1 dic): con 0.9 el cilindro sale (> 0.95) y las cajas de
+    # cartón/piernas no. Para el MobileNet-SSD VOC de prueba (bottle), 0.5.
+    conf_threshold: 0.9
     classes: ''                      # 'bottle' o 'pieza_a,pieza_b'; '' = todas
     max_rate_hz: 15.0
     labels_file: ''                  # '' = las del servidor / <modelo>.labels / VOC
