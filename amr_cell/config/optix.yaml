@@ -2,13 +2,14 @@
 # partes: primero navegacion_real (zonas medidas en el mapa), luego brazo_simulado: false.
 optix_bridge:
   ros__parameters:
-    # Broker de Optix: archivo con OPTIX_MQTT_HOST/PORT/USER/PASS (permisos 600).
-    # '' = broker_host/broker_port sin usuario (el broker local, para pruebas).
-    credentials_file: ~/.config/omrover/optix.env
+    # Broker de Optix: archivo con OPTIX_MQTT_HOST/PORT/USER/PASS y AMR_ID (permisos 600),
+    # como pide la guía de conexión de la celda. '' = broker_host/broker_port sin usuario
+    # (el broker local, para pruebas).
+    credentials_file: ~/.config/tlaloc/optix.env
     broker_host: 127.0.0.1
     broker_port: 18883
-    topic_prefix: amr
-    client_id: NUC_AMR_OMROVER
+    topic_prefix: ''                # '' = AMR_ID del archivo (amr1/amr2); sin archivo, 'amr'
+    client_id: ''                   # '' = TLALOC_<AMR_ID>_NUC
 
     navegacion_real: false          # false: cada traslado se simula (el robot no se mueve)
     brazo_simulado: true            # true: recoger/dejar se simulan

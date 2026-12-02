@@ -84,11 +84,11 @@ class OptixBridge(Node):
     def __init__(self):
         super().__init__('optix_bridge')
         d = self.declare_parameter
-        d('credentials_file', '~/.config/omrover/optix.env')   # '' = broker_host sin auth
+        d('credentials_file', '~/.config/tlaloc/optix.env')    # '' = broker_host sin auth
         d('broker_host', '127.0.0.1')
         d('broker_port', 18883)
-        d('topic_prefix', 'amr')
-        d('client_id', 'NUC_AMR_OMROVER')
+        d('topic_prefix', '')       # '' = el AMR_ID de credentials_file (amr1, amr2), si no 'amr'
+        d('client_id', '')          # '' = TLALOC_<AMR_ID>_NUC (único en el broker)
         d('navegacion_real', False)
         d('brazo_simulado', True)
         d('t_sim_nav_s', 6.0)
@@ -116,7 +116,10 @@ class OptixBridge(Node):
 
         self.routine = Routine()
         self.zones = optix.read_zones(p('zonas_archivo'))
-        self.topics = optix.topics(p('topic_prefix'))
+        self.broker = self.broker_config()
+        self.prefix = p('topic_prefix') or self.broker['amr_id'] or 'amr'
+        self.topics = optix.topics(self.prefix)
+        self.simulated = (not p('navegacion_real')) or p('brazo_simulado')
         self.lock = threading.Lock()
         self.llc = None
         self.t_llc = None
@@ -162,22 +165,28 @@ class OptixBridge(Node):
 
     # ------------------------------------------------------------------ MQTT
 
-    def connect_mqtt(self):
+    def broker_config(self):
         p = self.p
         if p('credentials_file'):
-            host, port, user, password = optix.read_credentials(p('credentials_file'))
-        else:
-            host, port, user, password = p('broker_host'), int(p('broker_port')), '', ''
-        client = make_client(p('client_id'),
+            return optix.read_credentials(p('credentials_file'))
+        return {'host': p('broker_host'), 'port': int(p('broker_port')), 'user': '',
+                'password': '', 'amr_id': ''}
+
+    def connect_mqtt(self):
+        b = self.broker
+        client_id = self.p('client_id') or f'TLALOC_{self.prefix.upper()}_NUC'
+        client = make_client(client_id,
                              will=(self.topics['estado'], optix.payload({'Conectado': False}),
                                    1, True),
-                             username=user, password=password)
+                             username=b['user'], password=b['password'])
+        host, port = b['host'], b['port']
         client.on_connect = self.on_connect
         client.on_disconnect = self.on_disconnect
         client.on_message = lambda c, u, m: self.inbox.put(bytes(m.payload))
         client.connect_async(host, port, 30)
         client.loop_start()
-        self.get_logger().info(f'broker de la celda: {host}:{port}')
+        self.get_logger().info(f'broker de la celda: {host}:{port} como {b["user"] or "anónimo"}'
+                               f' ({client_id}), tópicos {self.prefix}/...')
         return client
 
     def on_connect(self, client, userdata, flags, rc):
@@ -297,11 +306,11 @@ class OptixBridge(Node):
     def publish_state(self):
         estop, _, _, level, pct, modo = self.robot()
         r = self.routine
-        tags = {
+        estado = {
             'Conectado': True,
             'Modo': modo,
             'EnMovimiento': r.busy(),
-            'Paro': True if estop is None else estop,
+            'Paro': True if estop is None else estop,     # sin dato = paro, nunca false
             'LocalizacionOK': bool(self.loc_ok),
             'BateriaPct': pct,
             'BateriaNivel': level,
@@ -309,12 +318,12 @@ class OptixBridge(Node):
             'Y': self.pose[1],
             'Yaw': self.pose[2],
             'ZonaActual': r.zona_tag(),
-            'Rutina': r.rutina,
-            'Paso': r.paso,
-            'Ciclos': r.ciclos,
-            'Respuesta': r.respuesta,
         }
-        self.mqtt.publish(self.topics['estado'], optix.payload(tags), qos=0, retain=True)
+        # Lo simulado se marca: la guía de la celda pide no hacerlo pasar por real.
+        rutina = {'Rutina': r.rutina, 'Paso': r.paso, 'Ciclos': r.ciclos,
+                  'Respuesta': ('[SIM] ' if self.simulated else '') + r.respuesta}
+        self.mqtt.publish(self.topics['estado'], optix.payload(estado), qos=1, retain=True)
+        self.mqtt.publish(self.topics['rutina'], optix.payload(rutina), qos=1, retain=True)
         if r.changed:
             self.get_logger().info(f'{r.rutina} {r.paso} {r.zona_tag()}: {r.respuesta}')
             m = MissionState()

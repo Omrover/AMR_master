@@ -1,10 +1,12 @@
 """Protocolo MQTT de la celda con FactoryTalk Optix (sin ROS ni paho: se prueba solo).
 
-Formato fijo de Optix en los tres tópicos:
+Formato fijo de Optix en todos los tópicos:
     {"Timestamp": "<ISO 8601>", "Records": [{"TagName": "...", "Value": ...}, ...]}
 
+El prefijo es el AMR_ID que asigna la celda (amr1, amr2; amr es el del primer AMR):
     <prefijo>/comando           Optix -> AMR   tags Comando (+ Zona en IR_A)
-    <prefijo>/estado            AMR -> Optix   cada 0.5 s, retenido; LWT {Conectado: false}
+    <prefijo>/estado            AMR -> Optix   ESTADO_TAGS cada 0.5 s; LWT {Conectado: false}
+    <prefijo>/rutina            AMR -> Optix   RUTINA_TAGS cada 0.5 s y en cada cambio
     <prefijo>/pieza_entregada   AMR -> Optix   tag PiezaEntregada = número de ciclo
 
 Contrato completo: CELL_CONTRACT.md.
@@ -12,6 +14,7 @@ Contrato completo: CELL_CONTRACT.md.
 import json
 import math
 import os
+import re
 import stat
 from datetime import datetime, timezone
 
@@ -19,16 +22,17 @@ COMMANDS = ('INICIAR', 'DETENER', 'ARMAR', 'IR_A', 'PIEZA_LISTA', 'MESA_LIBRE', 
 ZONES = ('INICIO', 'UR3', 'CARGA')
 MAX_PAYLOAD = 4096
 
-# Tags que publica el AMR en <prefijo>/estado, en este orden (los espera Optix).
-STATE_TAGS = ('Conectado', 'Modo', 'EnMovimiento', 'Paro', 'LocalizacionOK', 'BateriaPct',
-              'BateriaNivel', 'X', 'Y', 'Yaw', 'ZonaActual', 'Rutina', 'Paso', 'Ciclos',
-              'Respuesta')
+# Tags de cada tópico, en el orden de la guía de la celda.
+ESTADO_TAGS = ('Conectado', 'Modo', 'EnMovimiento', 'Paro', 'LocalizacionOK', 'BateriaPct',
+               'BateriaNivel', 'X', 'Y', 'Yaw', 'ZonaActual')
+RUTINA_TAGS = ('Rutina', 'Paso', 'Ciclos', 'Respuesta')
+AMR_ID_RE = re.compile(r'[a-z][a-z0-9_]*')
 
 
 def topics(prefix='amr'):
     prefix = prefix.rstrip('/')
     return {'comando': f'{prefix}/comando', 'estado': f'{prefix}/estado',
-            'pieza': f'{prefix}/pieza_entregada'}
+            'rutina': f'{prefix}/rutina', 'pieza': f'{prefix}/pieza_entregada'}
 
 
 def payload(tags, now=None):
@@ -68,9 +72,12 @@ def command(tags):
 
 
 def read_credentials(path):
-    """Archivo KEY=VALUE con OPTIX_MQTT_HOST/PORT/USER/PASS -> (host, port, user, pass).
+    """Archivo KEY=VALUE (OPTIX_MQTT_HOST/PORT/USER/PASS y AMR_ID) -> dict
+    host, port, user, password, amr_id ('' si no viene).
 
-    En Linux exige permisos 600: tiene la contraseña del broker de la celda.
+    En Linux exige permisos 600: tiene la contraseña del broker de la celda. Si viene
+    AMR_ID, tiene que coincidir con el usuario (amr1 con amr1): así un AMR no publica
+    en los tópicos de otro por un archivo copiado.
     """
     path = os.path.expanduser(path)
     if not os.path.isfile(path):
@@ -92,8 +99,16 @@ def read_credentials(path):
                            'OPTIX_MQTT_PASS') if not values.get(k)]
     if missing:
         raise RuntimeError(f'Faltan en {path}: {", ".join(missing)}')
-    return (values['OPTIX_MQTT_HOST'], int(values['OPTIX_MQTT_PORT']),
-            values['OPTIX_MQTT_USER'], values['OPTIX_MQTT_PASS'])
+    amr_id = values.get('AMR_ID', '').strip().lower()
+    if amr_id:
+        if not AMR_ID_RE.fullmatch(amr_id):
+            raise RuntimeError(f'AMR_ID inválido en {path}: "{amr_id}" (p. ej. amr1)')
+        if values['OPTIX_MQTT_USER'] != amr_id:
+            raise RuntimeError(f'En {path} el usuario ({values["OPTIX_MQTT_USER"]}) y el '
+                               f'AMR_ID ({amr_id}) deben coincidir')
+    return {'host': values['OPTIX_MQTT_HOST'], 'port': int(values['OPTIX_MQTT_PORT']),
+            'user': values['OPTIX_MQTT_USER'], 'password': values['OPTIX_MQTT_PASS'],
+            'amr_id': amr_id}
 
 
 def read_zones(path):
