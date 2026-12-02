@@ -111,22 +111,101 @@ def read_credentials(path):
             'amr_id': amr_id}
 
 
-def read_zones(path):
-    """zonas.yaml -> {ZONA: (x, y, yaw_rad)} en el frame map; las zonas con null se omiten."""
+ZONES_HEADER = """\
+# Posiciones fijas de la celda (las escribe `ros2 run amr_cell cell_teach`; se pueden
+# editar a mano). Por zona:
+#   x, y, yaw_deg  pose del robot en el frame map (Nav2 la usa como meta)
+#   mesa_z         altura de la mesa frente al robot, en base_footprint, medida con la
+#                  cámara (el mismo marco que el brazo; no con cinta)
+#   dejar          [x, y] en base_footprint donde se deja la pieza (UR3)
+"""
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _load_yaml(path):
     path = os.path.expanduser(path)
     if not os.path.isfile(path):
         return {}
     import yaml
     with open(path, encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    zones = {}
-    for name, z in (data.get('zonas') or {}).items():
-        try:
-            zones[str(name).upper()] = (float(z['x']), float(z['y']),
-                                        math.radians(float(z['yaw_deg'])))
-        except (TypeError, KeyError, ValueError):
-            continue
-    return zones
+        return yaml.safe_load(f) or {}
+
+
+def read_stations(path):
+    """zonas.yaml -> {ZONA: {'pose': (x, y, yaw_rad) | None, 'mesa_z': m | None,
+    'dejar': (x, y) | None}}. Lo que falte o esté en null queda en None."""
+    out = {}
+    for name, z in (_load_yaml(path).get('zonas') or {}).items():
+        z = z if isinstance(z, dict) else {}
+        x, y, yaw = _num(z.get('x')), _num(z.get('y')), _num(z.get('yaw_deg'))
+        drop = z.get('dejar')
+        drop = (_num(drop[0]), _num(drop[1])) if isinstance(drop, (list, tuple)) \
+            and len(drop) >= 2 else (None, None)
+        out[str(name).upper()] = {
+            'pose': (x, y, math.radians(yaw)) if None not in (x, y, yaw) else None,
+            'mesa_z': _num(z.get('mesa_z')),
+            'dejar': drop if None not in drop else None,
+        }
+    return out
+
+
+def read_zones(path):
+    """zonas.yaml -> {ZONA: (x, y, yaw_rad)} en el frame map; las zonas sin pose se omiten."""
+    return {n: s['pose'] for n, s in read_stations(path).items() if s['pose'] is not None}
+
+
+def write_station(path, name, **fields):
+    """Actualiza (o crea) la zona `name` de zonas.yaml con fields (x, y, yaw_deg, mesa_z,
+    dejar) sin tocar las demás. Escritura atómica; devuelve la zona como quedó."""
+    import yaml
+    path = os.path.expanduser(path)
+    data = _load_yaml(path)
+    zones = data.get('zonas') or {}
+    for z in ZONES:
+        zones.setdefault(z, {'x': None, 'y': None, 'yaw_deg': None})
+    zone = dict(zones.get(name.upper()) or {})
+    for k, v in fields.items():
+        zone[k] = [round(float(a), 3) for a in v] if isinstance(v, (list, tuple)) \
+            else (round(float(v), 3) if v is not None else None)
+    zones[name.upper()] = zone
+    data['zonas'] = zones
+    folder = os.path.dirname(path) or '.'
+    os.makedirs(folder, exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(ZONES_HEADER)
+        yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True, default_flow_style=None)
+    os.replace(tmp, path)
+    return zone
+
+
+def place_target(stations, held_z, drop_pose, grasp_height):
+    """Dónde dejar la pieza al llegar a UR3, en base_footprint -> ((x, y, z), explicación).
+
+    x, y: `dejar` de UR3 en zonas.yaml, si no drop_pose. z: con mesa_z de UR3 medida,
+    mesa + altura a la que el gripper sostiene la pieza sobre su base. Esa altura sale
+    del agarre en INICIO (held_z - mesa_z de INICIO) si las dos están; si no, grasp_height.
+    Sin mesa_z de UR3, la z de drop_pose."""
+    ur3 = stations.get('UR3') or {}
+    x, y = ur3['dejar'] if ur3.get('dejar') else (float(drop_pose[0]), float(drop_pose[1]))
+    mesa = ur3.get('mesa_z')
+    if mesa is None:
+        return (x, y, float(drop_pose[2])), 'drop_pose (sin mesa_z de UR3 en zonas.yaml)'
+    ini = (stations.get('INICIO') or {}).get('mesa_z')
+    if held_z is not None and ini is not None and 0.0 < held_z - ini < 0.3:
+        h = held_z - ini
+        how = f'mesa UR3 {mesa:.3f} + {h * 100:.1f} cm (altura del agarre en INICIO)'
+    else:
+        h = float(grasp_height)
+        how = f'mesa UR3 {mesa:.3f} + grasp_height {h * 100:.1f} cm'
+    return (x, y, mesa + h), how
 
 
 def battery_level(volt, low_v, critical_v):

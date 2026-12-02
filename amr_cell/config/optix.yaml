@@ -23,14 +23,21 @@ optix_bridge:
     dock_type: dummy_dock
     nav_timeout_s: 180.0
 
-    # Brazo real: RECOGER = scan -> detect_object -> pick_object -> bandeja;
-    # DEJAR = bandeja -> place_object en drop_pose (base_footprint, al llegar a UR3).
+    # Brazo real: RECOGER = scan -> detect_object -> pick_object -> carry (la pieza va en
+    # el gripper; la bandeja del URDF no se alcanza con el gripper horizontal). Si el
+    # agarre falla, otra vez desde scan (pick_attempts). DEJAR = place_object en UR3:
+    # x, y = `dejar` y z = `mesa_z` de UR3 en zonas.yaml + altura del agarre (cell_teach);
+    # sin eso, drop_pose.
     piece_class: 'cilindro'         # 'tag:1', 'cilindro'... '' = cualquiera
     min_confidence: 0.9             # igual que conf_threshold del detector (modelo piezas)
     detect_timeout_s: 5.0
     scan_settle_s: 1.0
-    carry: tray                     # tray | gripper
-    drop_pose: [0.50, 0.0, 0.55]
+    detect_attempts: 2
+    pick_attempts: 2
+    carry: gripper                  # gripper | tray
+    carry_pose: carry               # arm_server.yaml: TCP (0.30, 0, 0.72), gripper horizontal
+    drop_pose: [0.50, 0.0, 0.55]    # respaldo (base_footprint) sin zonas.yaml de UR3
+    grasp_height: 0.045             # m sobre la base de la pieza, si no hay mesa_z de INICIO
     arm_speed: 0.5
     arm_timeout_s: 120.0
 

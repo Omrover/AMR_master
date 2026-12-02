@@ -24,5 +24,6 @@ setup(
     entry_points={'console_scripts': [
         'optix_bridge = amr_cell.optix_bridge:main',
         'optix_sim = amr_cell.optix_sim:main',
+        'cell_teach = amr_cell.teach:main',
     ]},
 )
