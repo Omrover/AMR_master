@@ -1,6 +1,7 @@
 """Reglas de cell_monitor (sin ROS, se prueban solas): qué mensajes van a la terminal,
 cómo se leen las fallas del MCU y qué pista dar para cada error conocido."""
 import math
+import re
 
 # Bits de /llc/status.faults (AMR_LLC/protocol/CONTRACT.md).
 FAULT_BITS = ((1, 'RoboClaw 128'), (2, 'RoboClaw 129'), (4, 'IMU'), (8, 'CAN del brazo'),
@@ -26,6 +27,10 @@ HINTS = (
                            '"{data: false}"'),
     ('Failed to transform initial pose', 'dar otra vez la 2D Pose Estimate en RViz'),
     ('el MCU detuvo el brazo', 'paro breve o reinicio del MCU: revisar /llc/status'),
+    ('Failed to make progress', 'si pasa al llegar a una zona: la meta está muy pegada a la '
+                                'mesa; enseñarla más lejos (ver K3)'),
+    ('Robot to approach', 'el collision_monitor frena: hay algo a menos de 1 s del footprint'),
+    ('Robot to stop', 'el collision_monitor detuvo el robot: obstáculo dentro del footprint'),
 )
 
 LEVELS = {10: 'DEBUG', 20: 'INFO', 30: 'WARN', 40: 'ERROR', 50: 'FATAL'}
@@ -49,6 +54,14 @@ def battery_level(volt, low_v=21.0, critical_v=19.8):
     if volt <= critical_v:
         return 'CRITICA'
     return 'BAJA' if volt <= low_v else 'OK'
+
+
+_NUM = re.compile(r'[-+]?\d+(?:\.\d+)?')
+
+
+def dedup_key(name, msg):
+    """Clave para no repetir: los números no cuentan ('loop rate is 15.8 Hz' = '18.2 Hz')."""
+    return name, _NUM.sub('#', msg)[:80]
 
 
 class Dedup(object):
@@ -75,6 +88,8 @@ def rosout_wanted(name, level, msg):
         return True
     if level >= 20 and name == 'optix_bridge':
         return True
+    if level >= 20 and name == 'collision_monitor':
+        return 'Robot to approach' in msg or 'Robot to stop' in msg or 'slowdown' in msg
     return level >= 20 and name == 'bt_navigator' and (
         'Begin navigating' in msg or 'Goal succeeded' in msg or 'Goal failed' in msg
         or 'aborted' in msg)
