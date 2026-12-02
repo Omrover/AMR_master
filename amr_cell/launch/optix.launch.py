@@ -3,9 +3,12 @@
     ros2 launch amr_cell optix.launch.py                       # broker real de Optix
     ros2 launch amr_cell optix.launch.py sim:=true             # broker local, sin Optix
     ros2 launch amr_cell optix.launch.py navegacion_real:=true brazo_simulado:=false
+    ros2 launch amr_cell optix.launch.py sim:=true broker_host:=192.168.3.16 broker_port:=1884
 
-sim:=true usa el broker local del robot (127.0.0.1:18883, el de llc_bridge) sin
-credenciales; los comandos se mandan con `ros2 run amr_cell optix_sim`.
+sim:=true: sin archivo de credenciales, al broker_host:broker_port (por defecto el broker
+local del robot, 127.0.0.1:18883, el de llc_bridge), sin usuario. Sirve para el Optix
+simulado (`ros2 run amr_cell optix_sim`) o para un broker de Optix sin contraseña.
+Sin sim:=true, host, puerto y usuario salen de credentials_file.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -27,11 +30,16 @@ def generate_launch_description():
         DeclareLaunchArgument('navegacion_real', default_value='false'),
         DeclareLaunchArgument('brazo_simulado', default_value='true'),
         DeclareLaunchArgument('zonas_archivo', default_value='~/maps/zonas.yaml'),
+        DeclareLaunchArgument('broker_host', default_value='127.0.0.1',
+                              description='solo con sim:=true (sin credenciales)'),
+        DeclareLaunchArgument('broker_port', default_value='18883'),
         Node(package='amr_cell', executable='optix_bridge', name='optix_bridge',
              output='screen',
              parameters=[cfg, {
                  'credentials_file': ParameterValue(creds, value_type=str),
                  'navegacion_real': ParameterValue(arg('navegacion_real'), value_type=bool),
                  'brazo_simulado': ParameterValue(arg('brazo_simulado'), value_type=bool),
-                 'zonas_archivo': arg('zonas_archivo')}]),
+                 'zonas_archivo': arg('zonas_archivo'),
+                 'broker_host': arg('broker_host'),
+                 'broker_port': ParameterValue(arg('broker_port'), value_type=int)}]),
     ])

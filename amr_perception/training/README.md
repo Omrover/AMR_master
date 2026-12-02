@@ -16,6 +16,7 @@ capture_dataset ─► etiquetar (VOC) ─► voc_to_tfrecord ─► make_config
 | `Dockerfile` | TF 1.15.5 (Python 3.6) + Object Detection API v1.13.0 + dependencias del Model Optimizer |
 | `voc_to_tfrecord.py` | XML VOC (makesense.ai/labelImg/CVAT) → `train.record`, `val.record`, `label_map.pbtxt`, `piezas.labels`. Con `--check` revisa lo etiquetado sin TensorFlow |
 | `make_config.py` | `pipeline.config` desde el ejemplo `ssd_mobilenet_v2_coco.config` de la API |
+| `show_loss.py` | Pérdida y pasos/s del entrenamiento leyendo los eventos de TensorBoard (sin TF ni sudo) |
 | `check_model.py` | Corre el `.pb` exportado sobre imágenes que no se usaron para entrenar: cajas dibujadas, recall por clase y falsas detecciones |
 
 Nada de esto se probó de punta a punta todavía (no había dataset). Los scripts sí
@@ -126,14 +127,19 @@ lo mismo para val. Si hay errores no convierte (corrígelos; `--force` los ignor
 ```bash
 python3 /code/make_config.py --data /work/data \
     --checkpoint /work/pretrained/ssd_mobilenet_v2_coco_2018_03_29/model.ckpt \
-    --out /work/train/pipeline.config --steps 3000 --batch 8
+    --out /work/pipeline.config --steps 2000 --batch 8
 ```
+
+**El config va fuera de `/work/train`:** `legacy/train.py` lo copia a
+`train_dir/pipeline.config` y, si es el mismo archivo, lo deja en 0 bytes. El entrenamiento
+no se entera (ya lo leyó), pero la exportación (E7) sí. Si te pasó, vuelve a correr
+`make_config.py` con `--out /work/pipeline.config`: sale el mismo config.
 
 ## E6. Entrenar
 
 ```bash
 python3 /models/research/object_detection/legacy/train.py --logtostderr \
-    --train_dir=/work/train --pipeline_config_path=/work/train/pipeline.config
+    --train_dir=/work/train --pipeline_config_path=/work/pipeline.config
 ```
 
 - Imprime `global step N: loss = X`. La pérdida empieza en ~10–15 y debe bajar a ~1–3.
@@ -148,7 +154,7 @@ python3 /models/research/object_detection/legacy/train.py --logtostderr \
 ```bash
 CKPT=$(ls /work/train/model.ckpt-*.index | sort -t- -k2 -n | tail -1); CKPT=${CKPT%.index}
 python3 /models/research/object_detection/export_inference_graph.py --input_type image_tensor \
-    --pipeline_config_path /work/train/pipeline.config --trained_checkpoint_prefix $CKPT \
+    --pipeline_config_path /work/pipeline.config --trained_checkpoint_prefix $CKPT \
     --output_directory /work/export
 ```
 

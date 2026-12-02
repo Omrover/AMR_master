@@ -1,7 +1,10 @@
 """pipeline.config para afinar ssd_mobilenet_v2_coco con las piezas.
 
     python3 make_config.py --data /work/data --checkpoint /work/pretrained/model.ckpt \
-        --out /work/train/pipeline.config --steps 4000 --batch 8
+        --out /work/pipeline.config --steps 2000 --batch 8
+
+OJO: --out fuera de train_dir. legacy/train.py copia el config a
+train_dir/pipeline.config y, si es el mismo archivo, lo deja en 0 bytes.
 
 Parte del config de ejemplo de la Object Detection API (samples/configs/
 ssd_mobilenet_v2_coco.config, el que corresponde al checkpoint de COCO) y cambia solo:
