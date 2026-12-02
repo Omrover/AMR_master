@@ -185,6 +185,28 @@ cp /work/data/piezas.labels /work/ir/
 - **Si el Model Optimizer falla en el reemplazo de `Postprocessor`:** prueba con
   `ssd_support_api_v1.14.json` en lugar de `ssd_v2_support.json`.
 
+## E11. Si quedan detecciones falsas: negativas difíciles y más pasos
+
+Primero lo barato:
+- **Umbral:** con `check_model.py --threshold 0.9`, el cilindro suele salir arriba de 0.95 y
+  las falsas abajo.
+- **Filtro por tamaño:** `size_min`/`size_max` del `object_localizer` en `perception.yaml`.
+
+Si la red misma tiene que bajar las falsas (criterio E8, < 0.1 por foto):
+1. **Fotos sin cilindro de lo que confunde** (cajas de cartón, piernas, muebles), con prefijo
+   `neg`:
+   ```bash
+   ros2 run amr_perception capture_dataset --key --out ~/amr_train/dataset/images --prefix neg_dificil --count 40
+   ```
+2. **TFRecords otra vez** (los XML pueden estar en `dataset/` o en `dataset/xml/`):
+   ```bash
+   $RUN python3 /code/voc_to_tfrecord.py --images /work/dataset/images --annotations /work/dataset        --classes cilindro --out /work/data --negatives
+   $RUN python3 /code/make_config.py --data /work/data        --checkpoint /work/pretrained/ssd_mobilenet_v2_coco_2018_03_29/model.ckpt        --out /work/pipeline.config --steps 3000 --batch 8
+   ```
+3. **Seguir entrenando:** el mismo comando de E6, con el mismo `train_dir`. Retoma solo desde
+   el último checkpoint (`model.ckpt-2000`) y sigue hasta el paso 3000, ~50 min.
+4. **E7–E8 otra vez** con `model.ckpt-3000`.
+
 ## E10. Desplegar y probar (fuera del contenedor)
 
 ```bash

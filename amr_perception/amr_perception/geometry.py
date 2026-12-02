@@ -206,6 +206,20 @@ def horizontal_dir(origin, point):
     return v / n if n > 1e-9 else np.zeros(3)
 
 
+def box_size_m(box, z, k):
+    """(ancho, alto) en m de una caja (u0, v0, u1, v1) en pixeles vista a la profundidad z."""
+    k = np.asarray(k, dtype=np.float64).reshape(3, 3)
+    return ((box[2] - box[0]) * z / k[0, 0], (box[3] - box[1]) * z / k[1, 1])
+
+
+def size_ok(wh, size_min, size_max):
+    """¿(ancho, alto) dentro de [size_min, size_max]? Un 0 en un límite = sin ese límite."""
+    for v, lo, hi in zip(wh, size_min, size_max):
+        if (lo > 0.0 and v < lo) or (hi > 0.0 and v > hi):
+            return False
+    return True
+
+
 def depth_in_box(depth, box, scale=0.001, shrink=0.5, z_min=0.15, z_max=3.0, min_valid=10):
     """Mediana de la profundidad (m) dentro de la caja (u0, v0, u1, v1), reducida al
     centro por `shrink` (0.5 = la mitad central: evita el fondo en los bordes).

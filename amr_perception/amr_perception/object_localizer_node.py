@@ -18,6 +18,11 @@ agarre:
   ray_offset     m que se mete en la pieza, en horizontal y en la dirección en que la
                  mira la cámara (medio fondo de la pieza: 0.02 para una de 4 cm).
   center_offset  [x, y, z] fijo en output_frame, p. ej. [0, 0, -0.01].
+
+Filtro por tamaño (solo con detections): con la profundidad, cada caja se pasa a metros
+(ancho y alto vistos). Las que no caen en [size_min, size_max] se descartan: una caja de
+cartón, una pierna o un pedazo de piso no miden lo que la pieza. 0 = sin límite. En la
+imagen de debug las aceptadas muestran su tamaño en cm y las descartadas salen en rojo.
 Con continuous:=true publica ~/object_pose a max_rate_hz para la prueba con cinta.
 """
 import collections
@@ -47,7 +52,7 @@ try:
 except ImportError:  # pragma: no cover
     cv2 = None
 
-Found = collections.namedtuple('Found', 'cls score box uv z xyz_out frame stamp arrival')
+Found = collections.namedtuple('Found', 'cls score box uv z xyz_out frame stamp arrival wh')
 
 
 class ObjectLocalizer(Node):
@@ -68,6 +73,8 @@ class ObjectLocalizer(Node):
         d('tag_size', 0.04)              # m, solo para el respaldo PnP
         d('center_offset', [0.0, 0.0, 0.0])
         d('ray_offset', 0.0)
+        d('size_min', [0.0, 0.0])        # m (ancho, alto) vistos; 0 = sin límite
+        d('size_max', [0.0, 0.0])
         d('continuous', False)
         d('max_rate_hz', 5.0)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -211,9 +218,12 @@ class ObjectLocalizer(Node):
             self.get_logger().warning(
                 f'sin TF {self.p("output_frame")} -> {header.frame_id}',
                 throttle_duration_sec=5.0)
-        found = []
+        found, rejected = [], []
         off = np.asarray(self.p('center_offset'), dtype=np.float64)
         ray_off = float(self.p('ray_offset'))
+        filt = self.p('source') == 'detections'
+        smin = [float(v) for v in self.p('size_min')]
+        smax = [float(v) for v in self.p('size_max')]
         for cls, score, box, z_pnp in boxes:
             z = None
             if depth is not None:
@@ -227,19 +237,23 @@ class ObjectLocalizer(Node):
                 z = z_pnp
             if z is None or t_out_cam is None:
                 continue
+            wh = g.box_size_m(box, z, self.k)
+            if filt and not g.size_ok(wh, smin, smax):
+                rejected.append((cls, box, wh))
+                continue
             uv = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
             p_cam = g.deproject(uv[0], uv[1], z, self.k)
             xyz = (t_out_cam @ np.append(p_cam, 1.0))[:3]
             xyz = xyz + ray_off * g.horizontal_dir(t_out_cam[:3, 3], xyz) + off
             found.append(Found(cls, score, box, uv, z, xyz, self.p('output_frame'),
-                               header.stamp, now))
+                               header.stamp, now, wh))
         with self.lock:
             self.results = found
             self.result_arrival = now
         if found and self.p('continuous'):
             self.pub_pose.publish(self.pose(max(found, key=lambda f: f.score)))
         if img is not None:
-            self.publish_debug(img, found, depth is None, header)
+            self.publish_debug(img, found, depth is None, header, rejected)
 
     def pose(self, f):
         m = PoseStamped()
@@ -249,15 +263,21 @@ class ObjectLocalizer(Node):
         m.pose.orientation.w = 1.0
         return m
 
-    def publish_debug(self, img, found, no_depth, header):
+    def publish_debug(self, img, found, no_depth, header, rejected=()):
         if self.pub_dbg.get_subscription_count() == 0:
             return
         for f in found:
             u0, v0, u1, v1 = (int(v) for v in f.box)
             cv2.rectangle(img, (u0, v0), (u1, v1), (0, 255, 0), 2)
             x, y, z = f.xyz_out
-            cv2.putText(img, f'{f.cls} {x:.3f} {y:.3f} {z:.3f}', (u0, max(15, v0 - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+            w, h = f.wh
+            cv2.putText(img, f'{f.cls} {x:.3f} {y:.3f} {z:.3f} ({w * 100:.0f}x{h * 100:.0f}cm)',
+                        (u0, max(15, v0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+        for cls, box, (w, h) in rejected:
+            u0, v0, u1, v1 = (int(v) for v in box)
+            cv2.rectangle(img, (u0, v0), (u1, v1), (0, 0, 255), 1)
+            cv2.putText(img, f'{cls}? {w * 100:.0f}x{h * 100:.0f}cm', (u0, max(15, v0 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
         if no_depth:
             cv2.putText(img, 'sin profundidad', (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                         (0, 0, 255), 2)

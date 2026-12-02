@@ -41,6 +41,11 @@ object_localizer:
     # corrige ~1 cm lateral repetible (cámara o cero de q1).
     ray_offset: 0.04
     center_offset: [0.0, -0.01, 0.0]
+    # Filtro por tamaño (source detections): ancho y alto VISTOS de la caja, en m; 0 = sin
+    # límite. Para el cilindro: pon size_min/size_max = 0, mira en ~/debug_image los cm que
+    # mide la caja verde del cilindro desde scan y deja ~±40 %.
+    size_min: [0.0, 0.0]
+    size_max: [0.0, 0.0]
     continuous: false
     max_rate_hz: 5.0
 
