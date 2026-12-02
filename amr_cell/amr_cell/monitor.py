@@ -24,8 +24,8 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityP
                        qos_profile_sensor_data)
 from rclpy.time import Time
 
-from amr_cell.monitor_rules import (Dedup, LEVELS, battery_level, decode_faults, hint_for,
-                                   rosout_wanted)
+from amr_cell.monitor_rules import (Dedup, LEVELS, battery_level, decode_faults, dedup_key,
+                                   hint_for, rosout_wanted)
 
 
 class Monitor(Node):
@@ -160,11 +160,11 @@ class Monitor(Node):
     def on_log(self, m):
         if m.name == self.get_name() or not rosout_wanted(m.name, m.level, m.msg):
             return
-        if not self.dedup.fresh((m.name, m.msg[:80]), time.monotonic()):
+        if not self.dedup.fresh(dedup_key(m.name, m.msg), time.monotonic()):
             return
         if m.name == 'optix_bridge' and m.level < 30:
             tag = 'CELDA'
-        elif m.name == 'bt_navigator' and m.level < 30:
+        elif m.name in ('bt_navigator', 'collision_monitor') and m.level < 30:
             tag = 'NAV'
         else:
             tag = LEVELS.get(m.level, str(m.level))

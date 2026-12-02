@@ -1,4 +1,5 @@
-from amr_cell.monitor_rules import Dedup, battery_level, decode_faults, hint_for, rosout_wanted
+from amr_cell.monitor_rules import (Dedup, battery_level, decode_faults, dedup_key, hint_for,
+                                   rosout_wanted)
 
 
 def test_decode_faults():
@@ -24,3 +25,13 @@ def test_dedup_and_battery():
     assert d.fresh('b', 10.0)
     assert battery_level(24.0) == 'OK' and battery_level(20.5) == 'BAJA'
     assert battery_level(19.5) == 'CRITICA' and battery_level(float('nan')) == 'SIN_DATO'
+
+
+def test_numbers_do_not_break_dedup():
+    a = dedup_key('controller_server', 'Control loop missed its desired rate of 20.0000 Hz. '
+                                       'Current loop rate is 15.8661 Hz.')
+    b = dedup_key('controller_server', 'Control loop missed its desired rate of 20.0000 Hz. '
+                                       'Current loop rate is 18.1551 Hz.')
+    assert a == b
+    assert rosout_wanted('collision_monitor', 20, 'Robot to approach for 1.000000 seconds')
+    assert 'más lejos' in hint_for('Failed to make progress')
