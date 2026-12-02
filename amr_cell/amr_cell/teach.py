@@ -111,13 +111,16 @@ def main(argv=None):
 
     rc = 0
     try:
-        spin(1.0)
+        spin(2.0)                    # que el buffer de TF tenga ~2 s de las dos cadenas
         if a.que == 'ver':
             st = optix.read_stations(a.archivo)
-            try:
-                rx, ry, ryaw, _ = robot_pose()
-            except TransformException:
-                rx = None
+            rx = None
+            for _ in range(20):
+                try:
+                    rx, ry, ryaw, _ = robot_pose()
+                    break
+                except TransformException:
+                    spin(0.1)
             print(f'{os.path.expanduser(a.archivo)}:')
             for z in optix.ZONES:
                 s = st.get(z) or {}
@@ -131,14 +134,15 @@ def main(argv=None):
 
         if a.que == 'zona':
             xs, ys, ss, cs = [], [], [], []
-            end = time.monotonic() + 1.5
-            while time.monotonic() < end:
+            err = None
+            end = time.monotonic() + 6.0
+            while len(xs) < 15 and time.monotonic() < end:
                 spin(0.1)
                 try:
                     x, y, yaw, age = robot_pose()
                 except TransformException as e:
-                    print(f'sin TF {a.map_frame} -> {a.base_frame}: {e}')
-                    return 1
+                    err = e                  # p. ej. extrapolación al arrancar: reintentar
+                    continue
                 if age > 2.0:
                     print(f'la localización tiene {age:.1f} s de vieja: ¿corre AMCL/slam?')
                     return 1
@@ -146,6 +150,9 @@ def main(argv=None):
                 ys.append(y)
                 ss.append(math.sin(yaw))
                 cs.append(math.cos(yaw))
+            if len(xs) < 5:
+                print(f'sin TF {a.map_frame} -> {a.base_frame} estable en 6 s: {err}')
+                return 1
             x, y = float(np.mean(xs)), float(np.mean(ys))
             yaw = math.atan2(float(np.mean(ss)), float(np.mean(cs)))
             spread = max(math.hypot(px - x, py - y) for px, py in zip(xs, ys))
