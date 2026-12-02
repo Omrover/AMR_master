@@ -91,3 +91,13 @@ def test_deproject_and_depth_median():
     depth[150, 150] = 0                    # hueco del sensor
     assert g.depth_in_box(depth, (100, 100, 200, 200)) == pytest.approx(0.40)
     assert g.depth_in_box(depth, (500, 400, 520, 420)) is None
+
+
+def test_box_size_and_filter():
+    k = [358.2, 0.0, 321.3, 0.0, 358.2, 179.3, 0.0, 0.0, 1.0]
+    w, h = g.box_size_m((300, 100, 343, 186), 0.5, k)          # 43x86 px a 50 cm
+    assert abs(w - 0.06) < 1e-3 and abs(h - 0.12) < 1e-3
+    assert g.size_ok((0.06, 0.12), [0.04, 0.08], [0.09, 0.18])
+    assert not g.size_ok((0.30, 0.40), [0.04, 0.08], [0.09, 0.18])   # caja de cartón
+    assert not g.size_ok((0.06, 0.40), [0.04, 0.08], [0.09, 0.18])   # pierna
+    assert g.size_ok((0.30, 0.40), [0.0, 0.0], [0.0, 0.0])           # sin límites
