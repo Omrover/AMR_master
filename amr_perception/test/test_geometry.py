@@ -101,3 +101,31 @@ def test_box_size_and_filter():
     assert not g.size_ok((0.30, 0.40), [0.04, 0.08], [0.09, 0.18])   # caja de cartón
     assert not g.size_ok((0.06, 0.40), [0.04, 0.08], [0.09, 0.18])   # pierna
     assert g.size_ok((0.30, 0.40), [0.0, 0.0], [0.0, 0.0])           # sin límites
+
+
+def _down_camera():
+    """Cámara a 0.75 m mirando 45° hacia abajo, hacia +x (frame óptico: z adelante, x der.)."""
+    c = s = math.sqrt(0.5)
+    zc, xc = np.array([c, 0.0, -s]), np.array([0.0, -1.0, 0.0])
+    return g.make_t(np.column_stack([xc, np.cross(zc, xc), zc]), [0.0, 0.0, 0.75])
+
+
+def test_ray_plane_and_plane_height():
+    t = _down_camera()
+    k = np.array([[100.0, 0, 64], [0, 100.0, 48], [0, 0, 1]])
+    hit = g.ray_plane_z(t, 64, 48, k, 0.60)           # centro: 0.15 m abajo a 45°
+    assert hit is not None
+    p, s = hit
+    assert abs(p[0] - 0.15) < 1e-9 and abs(p[1]) < 1e-9 and abs(p[2] - 0.60) < 1e-9
+    assert abs(s - 0.15 * math.sqrt(2)) < 1e-9
+    assert g.ray_plane_z(t, 64, 48, k, 0.90) is None   # plano arriba de la cámara
+    # profundidad sintética de la mesa a 0.60, con un hueco (pieza brillante)
+    depth = np.zeros((96, 128))
+    for v in range(96):
+        for u in range(128):
+            r = g.ray_plane_z(t, u, v, k, 0.60)
+            depth[v, u] = r[1] * 1000.0 if r else 0.0
+    depth[60:80, 50:70] = 0.0
+    z = g.plane_height(depth, k, t, exclude=[(50, 60, 70, 80)], min_px=50)
+    assert abs(z - 0.60) < 1e-6
+    assert g.plane_height(np.zeros((96, 128)), k, t) is None

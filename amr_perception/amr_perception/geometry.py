@@ -220,6 +220,44 @@ def size_ok(wh, size_min, size_max):
     return True
 
 
+def ray_plane_z(t_out_cam, u, v, k, plane_z):
+    """Dónde corta el rayo del pixel (u, v) al plano horizontal z = plane_z del frame de
+    salida. Devuelve (punto 3D en ese frame, profundidad óptica) o None si el rayo no
+    llega al plano hacia adelante."""
+    k = np.asarray(k, dtype=np.float64).reshape(3, 3)
+    d = t_out_cam[:3, :3] @ np.array([(u - k[0, 2]) / k[0, 0], (v - k[1, 2]) / k[1, 1], 1.0])
+    o = t_out_cam[:3, 3]
+    if abs(d[2]) < 1e-9:
+        return None
+    s = (plane_z - o[2]) / d[2]
+    if s <= 0.0:
+        return None
+    return o + s * d, float(s)
+
+
+def plane_height(depth, k, t_out_cam, scale=0.001, exclude=(), margin=10, z_min=0.15,
+                 z_max=1.5, step=2, min_px=200):
+    """Altura (z en el frame de salida) de la superficie donde están las piezas: mediana de
+    los pixeles válidos de la mitad de abajo de la imagen de profundidad, fuera de las cajas
+    `exclude` (u0, v0, u1, v1, en pixeles de esa imagen) más `margin`. k es la de ESA
+    imagen. None si quedan menos de min_px pixeles válidos (cada `step`)."""
+    k = np.asarray(k, dtype=np.float64).reshape(3, 3)
+    h, w = depth.shape[:2]
+    mask = np.zeros((h, w), dtype=bool)
+    mask[h // 2::step, ::step] = True
+    for u0, v0, u1, v1 in exclude:
+        mask[max(0, int(v0) - margin):max(0, int(v1) + margin + 1),
+             max(0, int(u0) - margin):max(0, int(u1) + margin + 1)] = False
+    z = depth.astype(np.float64) * scale
+    mask &= np.isfinite(z) & (z > z_min) & (z < z_max)
+    vv, uu = np.nonzero(mask)
+    if vv.size < min_px:
+        return None
+    zz = z[vv, uu]
+    pc = np.stack([(uu - k[0, 2]) * zz / k[0, 0], (vv - k[1, 2]) * zz / k[1, 1], zz], axis=1)
+    return float(np.median(pc @ t_out_cam[2, :3] + t_out_cam[2, 3]))
+
+
 def depth_in_box(depth, box, scale=0.001, shrink=0.5, z_min=0.15, z_max=3.0, min_valid=10):
     """Mediana de la profundidad (m) dentro de la caja (u0, v0, u1, v1), reducida al
     centro por `shrink` (0.5 = la mitad central: evita el fondo en los bordes).

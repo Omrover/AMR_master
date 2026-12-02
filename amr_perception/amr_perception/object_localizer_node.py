@@ -23,7 +23,16 @@ Filtro por tamaño (solo con detections): con la profundidad, cada caja se pasa 
 (ancho y alto vistos). Las que no caen en [size_min, size_max] se descartan: una caja de
 cartón, una pierna o un pedazo de piso no miden lo que la pieza. 0 = sin límite. En la
 imagen de debug las aceptadas muestran su tamaño en cm y las descartadas salen en rojo.
-Con continuous:=true publica ~/object_pose a max_rate_hz para la prueba con cinta.
+
+Respaldo por plano (plane_fallback, solo con detections): una pieza o una mesa brillante
+reflejan el patrón infrarrojo y la caja queda sin profundidad. Entonces el pie de la caja
+(donde la pieza toca la mesa) se proyecta sobre el plano z = table_z del output_frame:
+eso da x, y; z = table_z + object_height / 2. table_z = 0 la estima de la profundidad
+válida de la mitad de abajo de la imagen (las orillas de la mesa), en el mismo frame, así
+que un error de altura de la cámara se cancela. Sin object_height no hay respaldo. En la
+imagen de debug salen en amarillo ([plano]); sin profundidad ni respaldo, en naranja.
+Con continuous:=true publica ~/object_pose a max_rate_hz para la prueba con cinta. Mientras
+alguien mira ~/debug_image también procesa (sin publicar la pose).
 """
 import collections
 import threading
@@ -52,7 +61,8 @@ try:
 except ImportError:  # pragma: no cover
     cv2 = None
 
-Found = collections.namedtuple('Found', 'cls score box uv z xyz_out frame stamp arrival wh')
+Found = collections.namedtuple('Found',
+                               'cls score box uv z xyz_out frame stamp arrival wh src')
 
 
 class ObjectLocalizer(Node):
@@ -75,6 +85,9 @@ class ObjectLocalizer(Node):
         d('ray_offset', 0.0)
         d('size_min', [0.0, 0.0])        # m (ancho, alto) vistos; 0 = sin límite
         d('size_max', [0.0, 0.0])
+        d('plane_fallback', False)       # sin profundidad: pie de la caja ∩ plano de la mesa
+        d('table_z', 0.0)                # m en output_frame; 0 = estimarla de la profundidad
+        d('object_height', 0.0)          # m, alto real de la pieza; 0 = sin respaldo
         d('continuous', False)
         d('max_rate_hz', 5.0)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -176,8 +189,12 @@ class ObjectLocalizer(Node):
     # ------------------------------------------------------------ proceso
 
     def wanted(self, now):
-        """¿Hay que procesar ahora? (continuo o un detect_object esperando, y la tasa)."""
-        if self.k is None or (not self.p('continuous') and self.pending == 0):
+        """¿Hay que procesar ahora? (continuo, un detect_object esperando o alguien mirando
+        ~/debug_image; y la tasa)."""
+        if self.k is None:
+            return False
+        if (not self.p('continuous') and self.pending == 0
+                and self.pub_dbg.get_subscription_count() == 0):
             return False
         if now - self.last_t < 1.0 / max(self.p('max_rate_hz'), 0.1):
             return False
@@ -218,12 +235,15 @@ class ObjectLocalizer(Node):
             self.get_logger().warning(
                 f'sin TF {self.p("output_frame")} -> {header.frame_id}',
                 throttle_duration_sec=5.0)
-        found, rejected = [], []
+        found, rejected, blind = [], [], []
         off = np.asarray(self.p('center_offset'), dtype=np.float64)
         ray_off = float(self.p('ray_offset'))
         filt = self.p('source') == 'detections'
         smin = [float(v) for v in self.p('size_min')]
         smax = [float(v) for v in self.p('size_max')]
+        obj_h = float(self.p('object_height'))
+        use_plane = filt and bool(self.p('plane_fallback')) and obj_h > 0.0
+        table = None
         for cls, score, box, z_pnp in boxes:
             z = None
             if depth is not None:
@@ -235,25 +255,56 @@ class ObjectLocalizer(Node):
                                    shrink=float(self.p('box_shrink')))
             if z is None:
                 z = z_pnp
-            if z is None or t_out_cam is None:
+            if t_out_cam is None:
                 continue
+            src = 'prof'
+            uv = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+            if z is not None:
+                p_cam = g.deproject(uv[0], uv[1], z, self.k)
+                xyz = (t_out_cam @ np.append(p_cam, 1.0))[:3]
+            else:
+                if use_plane and table is None:
+                    table = self.table_height(depth, size, boxes, t_out_cam)
+                hit = (g.ray_plane_z(t_out_cam, uv[0], box[3], self.k, table)
+                       if use_plane and table is not None else None)
+                if hit is None:
+                    blind.append((cls, box))
+                    continue
+                xyz, z = hit
+                xyz = xyz.copy()
+                xyz[2] = table + obj_h / 2.0
+                src = 'plano'
             wh = g.box_size_m(box, z, self.k)
             if filt and not g.size_ok(wh, smin, smax):
                 rejected.append((cls, box, wh))
                 continue
-            uv = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
-            p_cam = g.deproject(uv[0], uv[1], z, self.k)
-            xyz = (t_out_cam @ np.append(p_cam, 1.0))[:3]
             xyz = xyz + ray_off * g.horizontal_dir(t_out_cam[:3, 3], xyz) + off
             found.append(Found(cls, score, box, uv, z, xyz, self.p('output_frame'),
-                               header.stamp, now, wh))
+                               header.stamp, now, wh, src))
         with self.lock:
             self.results = found
             self.result_arrival = now
         if found and self.p('continuous'):
             self.pub_pose.publish(self.pose(max(found, key=lambda f: f.score)))
         if img is not None:
-            self.publish_debug(img, found, depth is None, header, rejected)
+            self.publish_debug(img, found, depth is None, header, rejected, blind, table)
+
+    def table_height(self, depth, size, boxes, t_out_cam):
+        """table_z fijo, o estimado de la profundidad válida (None si no se puede)."""
+        fixed = float(self.p('table_z'))
+        if fixed > 0.0:
+            return fixed
+        if depth is None:
+            return None
+        sy, sx = (1.0, 1.0)
+        if size is not None:
+            sy, sx = depth.shape[0] / size[0], depth.shape[1] / size[1]
+        k = self.k.copy()
+        k[0, :] *= sx
+        k[1, :] *= sy
+        return g.plane_height(depth, k, t_out_cam, scale=float(self.p('depth_scale')),
+                              exclude=[(b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy)
+                                       for _, _, b, _ in boxes])
 
     def pose(self, f):
         m = PoseStamped()
@@ -263,16 +314,27 @@ class ObjectLocalizer(Node):
         m.pose.orientation.w = 1.0
         return m
 
-    def publish_debug(self, img, found, no_depth, header, rejected=()):
+    def publish_debug(self, img, found, no_depth, header, rejected=(), blind=(), table=None):
         if self.pub_dbg.get_subscription_count() == 0:
             return
         for f in found:
             u0, v0, u1, v1 = (int(v) for v in f.box)
-            cv2.rectangle(img, (u0, v0), (u1, v1), (0, 255, 0), 2)
+            col = (0, 255, 0) if f.src == 'prof' else (0, 255, 255)
+            cv2.rectangle(img, (u0, v0), (u1, v1), col, 2)
             x, y, z = f.xyz_out
             w, h = f.wh
-            cv2.putText(img, f'{f.cls} {x:.3f} {y:.3f} {z:.3f} ({w * 100:.0f}x{h * 100:.0f}cm)',
-                        (u0, max(15, v0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+            tag = '' if f.src == 'prof' else ' [plano]'
+            cv2.putText(img, f'{f.cls} {x:.3f} {y:.3f} {z:.3f} '
+                             f'({w * 100:.0f}x{h * 100:.0f}cm){tag}',
+                        (u0, max(15, v0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+        for cls, box in blind:
+            u0, v0, u1, v1 = (int(v) for v in box)
+            cv2.rectangle(img, (u0, v0), (u1, v1), (0, 140, 255), 1)
+            cv2.putText(img, f'{cls}: sin prof.', (u0, max(15, v0 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 140, 255), 1)
+        if table is not None:
+            cv2.putText(img, f'mesa z={table:.3f}', (10, img.shape[0] - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
         for cls, box, (w, h) in rejected:
             u0, v0, u1, v1 = (int(v) for v in box)
             cv2.rectangle(img, (u0, v0), (u1, v1), (0, 0, 255), 1)
@@ -324,7 +386,9 @@ class ObjectLocalizer(Node):
         resp.detection = det
         x, y, z = best.xyz_out
         resp.message = (f'{best.cls} en ({x:.3f}, {y:.3f}, {z:.3f}) {best.frame}, '
-                        f'a {best.z:.3f} m de la cámara')
+                        f'a {best.z:.3f} m de la cámara'
+                        + (' (sin profundidad: plano de la mesa)' if best.src == 'plano'
+                           else ''))
         self.get_logger().info(resp.message)
         return resp
 
