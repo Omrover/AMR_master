@@ -9,6 +9,10 @@
 `mesa` mide con la profundidad, con el brazo en scan (--scan lo lleva), la superficie
 alrededor de (x, y) de base_footprint: queda en el MISMO marco que usa el brazo. No se
 mide con cinta: el modelo y la cinta difieren (~6 cm, 1 dic 2026).
+
+Si la mesa es casi de la altura de la cámara (la del UR3), la cubierta se ve rasante y sale
+sin profundidad: --borde toma la altura del canto (lo más alto de la cara vertical que la
+cámara sí ve frente al robot). --z la pone a mano (m, en base_footprint).
 """
 import argparse
 import math
@@ -26,22 +30,46 @@ def surface_height(depth_m, k, t_base_cam, center_xy, radius=0.06, z_min=0.15, z
     """Altura (z en el frame base) de la superficie alrededor de center_xy: mediana de los
     puntos de profundidad (m, imagen con su k) cuya xy en base cae a menos de radius.
     Devuelve (z, n_puntos, p90 - p10) o None si hay menos de min_px."""
-    k = np.asarray(k, dtype=np.float64).reshape(3, 3)
-    d = np.asarray(depth_m, dtype=np.float64)[::step, ::step]
-    vv, uu = np.mgrid[0:d.shape[0], 0:d.shape[1]]
-    vv, uu = vv * step, uu * step
-    ok = np.isfinite(d) & (d > z_min) & (d < z_max)
-    z = d[ok]
-    if z.size < min_px:
+    pb = _cloud(depth_m, k, t_base_cam, z_min, z_max, step)
+    if len(pb) < min_px:
         return None
-    pc = np.stack([(uu[ok] - k[0, 2]) * z / k[0, 0], (vv[ok] - k[1, 2]) * z / k[1, 1], z], 1)
-    pb = pc @ np.asarray(t_base_cam)[:3, :3].T + np.asarray(t_base_cam)[:3, 3]
     near = np.hypot(pb[:, 0] - center_xy[0], pb[:, 1] - center_xy[1]) < radius
     if near.sum() < min_px:
         return None
     zz = pb[near, 2]
     return (float(np.median(zz)), int(near.sum()),
             float(np.percentile(zz, 90) - np.percentile(zz, 10)))
+
+
+def _cloud(depth_m, k, t_base_cam, z_min, z_max, step):
+    """Imagen de profundidad (m) -> puntos válidos en el frame base (N x 3)."""
+    k = np.asarray(k, dtype=np.float64).reshape(3, 3)
+    d = np.asarray(depth_m, dtype=np.float64)[::step, ::step]
+    vv, uu = np.mgrid[0:d.shape[0], 0:d.shape[1]]
+    vv, uu = vv * step, uu * step
+    ok = np.isfinite(d) & (d > z_min) & (d < z_max)
+    z = d[ok]
+    pc = np.stack([(uu[ok] - k[0, 2]) * z / k[0, 0], (vv[ok] - k[1, 2]) * z / k[1, 1], z], 1)
+    return pc @ np.asarray(t_base_cam)[:3, :3].T + np.asarray(t_base_cam)[:3, 3]
+
+
+def edge_height(depth_m, k, t_base_cam, y0=0.0, half_width=0.06, x_max=1.0, step=2,
+                min_px=100):
+    """Altura de la cubierta por su canto: entre los puntos frente al robot (|y - y0| <
+    half_width, 0.15 < x < x_max) toma la cara más cercana (x del percentil 5 + 3 cm) y
+    devuelve (z del percentil 97 de esa cara, n_puntos, x del canto, alto visto de la cara)
+    o None si hay menos de min_px."""
+    pb = _cloud(depth_m, k, t_base_cam, 0.15, 3.0, step)
+    sel = (np.abs(pb[:, 1] - y0) < half_width) & (pb[:, 0] > 0.15) & (pb[:, 0] < x_max)
+    if sel.sum() < min_px:
+        return None
+    x_edge = float(np.percentile(pb[sel, 0], 5))
+    face = sel & (pb[:, 0] < x_edge + 0.03)
+    if face.sum() < min_px:
+        return None
+    z = pb[face, 2]
+    return (float(np.percentile(z, 97)), int(face.sum()), x_edge,
+            float(np.percentile(z, 97) - np.percentile(z, 3)))
 
 
 def depth_to_m(msg):
@@ -78,6 +106,10 @@ def main(argv=None):
     ap.add_argument('--y', type=float, default=0.0)
     ap.add_argument('--radio', type=float, default=0.06, help='m alrededor de (x, y)')
     ap.add_argument('--scan', action='store_true', help='llevar el brazo a scan antes de medir')
+    ap.add_argument('--borde', action='store_true',
+                    help='mesa: altura del canto (cubierta rasante, sin profundidad)')
+    ap.add_argument('--z', type=float, default=None,
+                    help='mesa: mesa_z a mano (m en base_footprint), sin medir')
     ap.add_argument('--depth-topic', default='/camera/depth/image_raw')
     ap.add_argument('--info-topic', default='/camera/color/camera_info')
     a = ap.parse_args(argv)
@@ -163,6 +195,13 @@ def main(argv=None):
             return 0
 
         # mesa
+        if a.z is not None:
+            fields = {'mesa_z': a.z}
+            if name == 'UR3':
+                fields['dejar'] = [a.x, a.y]
+            zone = optix.write_station(a.archivo, name, **fields)
+            print(f'{name}: {zone} -> {os.path.expanduser(a.archivo)} (mesa_z a mano)')
+            return 0
         from sensor_msgs.msg import CameraInfo, Image
         if a.scan:
             from rclpy.action import ActionClient
@@ -211,14 +250,37 @@ def main(argv=None):
                 except TransformException as e:
                     print(f'sin TF {a.base_frame} <- {msg.header.frame_id}: {e}')
                     continue
-            r = surface_height(d, k, mat_from_tf(tf), (a.x, a.y), radius=a.radio)
+            if a.borde:
+                r = edge_height(d, k, mat_from_tf(tf), y0=a.y, half_width=a.radio)
+            else:
+                r = surface_height(d, k, mat_from_tf(tf), (a.x, a.y), radius=a.radio)
             if r is not None:
                 results.append(r)
         if not results:
-            print(f'sin profundidad válida alrededor de ({a.x:.2f}, {a.y:.2f}) de '
-                  f'{a.base_frame}: ¿el brazo está en scan y la mesa se ve? (una mesa '
-                  'brillante o vista muy de lado sale sin profundidad)')
+            if a.borde:
+                print('no se ve el canto de la mesa frente al robot (¿brazo en scan?)')
+            else:
+                print(f'sin profundidad válida alrededor de ({a.x:.2f}, {a.y:.2f}) de '
+                      f'{a.base_frame}: ¿el brazo está en scan y la mesa se ve? (una mesa '
+                      'brillante o vista de lado sale sin profundidad; si la mesa es casi '
+                      'de la altura de la cámara, usar --borde)')
             return 1
+        if a.borde:
+            z = float(np.median([r[0] for r in results]))
+            x_edge = float(np.median([r[2] for r in results]))
+            tall = float(np.median([r[3] for r in results]))
+            print(f'canto de la mesa en x = {x_edge:.3f}: cubierta a z = {z:.3f} m en '
+                  f'{a.base_frame} (cara vista de {tall * 100:.0f} cm)')
+            if tall < 0.02:
+                print('aviso: la cara vista mide menos de 2 cm: ¿es el canto de la mesa?')
+            if name == 'UR3' and a.x < x_edge + 0.04:
+                print(f'aviso: dejar en x = {a.x:.2f} queda a menos de 4 cm del canto')
+            fields = {'mesa_z': z}
+            if name == 'UR3':
+                fields['dejar'] = [a.x, a.y]
+            zone = optix.write_station(a.archivo, name, **fields)
+            print(f'{name}: {zone} -> {os.path.expanduser(a.archivo)}')
+            return 0
         z = float(np.median([r[0] for r in results]))
         n = int(np.median([r[1] for r in results]))
         spread = float(np.median([r[2] for r in results]))

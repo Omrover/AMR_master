@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from amr_cell import optix
-from amr_cell.teach import surface_height
+from amr_cell.teach import edge_height, surface_height
 
 
 def test_place_target_without_and_with_teach():
@@ -64,3 +64,30 @@ def test_surface_height_from_synthetic_depth():
     z, n, spread = res
     assert abs(z - 0.62) < 1e-6 and n > 100 and spread < 1e-6
     assert surface_height(depth, k, t, (3.0, 0.0), radius=0.05) is None   # fuera de la vista
+
+
+def test_edge_height_of_a_table_seen_grazing():
+    """Cámara a 0.75 m mirando 16° abajo; mesa a 0.68 con canto en x = 0.43: la cubierta
+    no da profundidad (rasante) y solo se ve la cara vertical."""
+    a = math.radians(16.0)
+    zc = np.array([math.cos(a), 0.0, -math.sin(a)])
+    xc = np.array([0.0, -1.0, 0.0])
+    t = np.eye(4)
+    t[:3, :3] = np.column_stack([xc, np.cross(zc, xc), zc])
+    t[:3, 3] = [0.275, 0.0, 0.75]
+    k = np.array([[200.0, 0, 160], [0, 200.0, 120], [0, 0, 1]])
+    depth = np.zeros((240, 320))
+    for v in range(240):
+        for u in range(320):
+            dw = t[:3, :3] @ np.array([(u - 160) / 200.0, (v - 120) / 200.0, 1.0])
+            if dw[0] <= 1e-6:
+                continue
+            s = (0.43 - 0.275) / dw[0]               # cara vertical en x = 0.43
+            z = 0.75 + s * dw[2]
+            if 0.60 <= z <= 0.68:
+                depth[v, u] = s                      # profundidad óptica (z de la cámara)
+    res = edge_height(depth, k, t, step=1)
+    assert res is not None
+    z, n, x_edge, tall = res
+    assert abs(x_edge - 0.43) < 0.005 and abs(z - 0.68) < 0.005 and tall > 0.05
+    assert surface_height(depth, k, t, (0.50, 0.0), radius=0.05, step=1) is None
