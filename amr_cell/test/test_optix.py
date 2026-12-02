@@ -28,25 +28,40 @@ def test_payload_roundtrip_and_tag_paths():
 
 
 def test_topics_and_state_tags():
-    assert optix.topics('amr/') == {'comando': 'amr/comando', 'estado': 'amr/estado',
-                                    'pieza': 'amr/pieza_entregada'}
-    assert optix.STATE_TAGS[0] == 'Conectado' and optix.STATE_TAGS[-1] == 'Respuesta'
+    assert optix.topics('amr1/') == {'comando': 'amr1/comando', 'estado': 'amr1/estado',
+                                     'rutina': 'amr1/rutina', 'pieza': 'amr1/pieza_entregada'}
+    assert optix.ESTADO_TAGS == ('Conectado', 'Modo', 'EnMovimiento', 'Paro', 'LocalizacionOK',
+                                 'BateriaPct', 'BateriaNivel', 'X', 'Y', 'Yaw', 'ZonaActual')
+    assert optix.RUTINA_TAGS == ('Rutina', 'Paso', 'Ciclos', 'Respuesta')
 
 
 def test_credentials():
     d = tempfile.mkdtemp()
     path = os.path.join(d, 'optix.env')
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write('# broker de la celda\nOPTIX_MQTT_HOST=10.43.63.241\nOPTIX_MQTT_PORT=1884\n'
-                'OPTIX_MQTT_USER=amr\nOPTIX_MQTT_PASS=x=y\n')
+    def write(text):
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        if os.name == 'posix':
+            os.chmod(path, 0o600)
+
+    base = ('# broker de la celda\nOPTIX_MQTT_HOST=192.168.3.16\nOPTIX_MQTT_PORT=1884\n'
+            'OPTIX_MQTT_USER=amr1\nOPTIX_MQTT_PASS=x=y\n')
+    write(base + 'AMR_ID=AMR1\n')
+    assert optix.read_credentials(path) == {'host': '192.168.3.16', 'port': 1884,
+                                            'user': 'amr1', 'password': 'x=y', 'amr_id': 'amr1'}
     if os.name == 'posix':
         os.chmod(path, 0o644)
         with pytest.raises(RuntimeError):
             optix.read_credentials(path)                     # legible por otros
-        os.chmod(path, 0o600)
-    assert optix.read_credentials(path) == ('10.43.63.241', 1884, 'amr', 'x=y')
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write('OPTIX_MQTT_HOST=h\n')
+    write(base)
+    assert optix.read_credentials(path)['amr_id'] == ''      # sin AMR_ID: vale
+    write(base + 'AMR_ID=amr2\n')
+    with pytest.raises(RuntimeError):
+        optix.read_credentials(path)                         # usuario de otro AMR
+    write(base.replace('amr1', 'amr/#') + 'AMR_ID=amr/#\n')
+    with pytest.raises(RuntimeError):
+        optix.read_credentials(path)                         # comodines en el tópico
+    write('OPTIX_MQTT_HOST=h\n')
     with pytest.raises(RuntimeError):
         optix.read_credentials(path)
     with pytest.raises(RuntimeError):
