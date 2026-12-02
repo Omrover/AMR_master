@@ -98,12 +98,18 @@ INICIO: recoger pieza → ir a UR3 → (esperar MESA_LIBRE si la mesa está ocup
   hay que mandar `INICIAR` otra vez. Si llevaba la pieza a bordo, sigue a UR3.
 
 **Pasos con el robot real** (`navegacion_real: true`, `brazo_simulado: false`):
-- **Recoger:** `move_arm scan` → `detect_object` (`piece_class`) → `pick_object FROM_POSE` →
-  `place_object TO_TRAY` → `stow`.
-- **Dejar:** `pick_object FROM_TRAY` → `place_object TO_POSE` en `drop_pose` (relativa al robot
-  al llegar a UR3) → `stow`.
-- **Navegar:** Nav2 a la zona de `zonas.yaml`. A CARGA, con `carga_dock_id`, acopla con
-  opennav_docking y desacopla al salir.
+- **Recoger:** `move_arm scan` → `detect_object` (`piece_class`, hasta `detect_attempts`) →
+  `pick_object FROM_POSE` → `move_arm carry`: la pieza viaja en el gripper. Si el agarre falla,
+  repite desde `scan` hasta `pick_attempts` (un paro no se reintenta).
+- **Dejar:** `place_object TO_POSE` en la mesa del UR3 → `stow`. El punto sale de `zonas.yaml`:
+  x, y = `dejar` de UR3; z = `mesa_z` de UR3 + la altura a la que se agarró la pieza sobre la
+  mesa de INICIO. Sin esos datos, `drop_pose`.
+- **Navegar:** Nav2 a la pose de la zona en `zonas.yaml`. A CARGA, con `carga_dock_id`, acopla
+  con opennav_docking y desacopla al salir.
+- **Posiciones fijas:** se enseñan con el robot (`ros2 run amr_cell cell_teach`): la pose de
+  cada zona en el mapa y la altura de cada mesa, medida con la cámara en el marco del brazo.
+- **Bandeja (`carry: tray`):** queda como opción, pero la del URDF (sobre la cubierta, detrás del
+  brazo) no se alcanza con el gripper horizontal.
 
 ## Seguridad
 - **Velocidades:** el nodo nunca publica velocidades. Detener = cancelar las metas de Nav2 y del brazo.

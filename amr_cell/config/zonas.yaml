@@ -1,8 +1,12 @@
-# Zonas de la celda en el frame map. Copiar a ~/maps/zonas.yaml y medirlas en el mapa del
-# laboratorio: llevar el robot a cada zona (teleop) y leer
-#   ros2 run tf2_ros tf2_echo map base_footprint
-# Las que queden en null no se pueden usar con navegacion_real: true.
+# Posiciones fijas de la celda. Se llenan con el robot:
+#   ros2 run amr_cell cell_teach zona INICIO      (y UR3, CARGA): pose del robot en map
+#   ros2 run amr_cell cell_teach mesa INICIO --scan
+#   ros2 run amr_cell cell_teach mesa UR3 --scan --x 0.50 --y 0.0
+# y quedan en ~/maps/zonas.yaml (zonas_archivo). Por zona:
+#   x, y, yaw_deg  pose del robot en el frame map (meta de Nav2)
+#   mesa_z         altura de la mesa en base_footprint, medida con la cámara
+#   dejar          [x, y] en base_footprint donde se deja la pieza (UR3)
 zonas:
-  INICIO: {x: null, y: null, yaw_deg: null}   # frente a la mesa de las piezas
-  UR3: {x: null, y: null, yaw_deg: null}      # frente a la mesa del UR3 (drop_pose al llegar)
+  INICIO: {x: null, y: null, yaw_deg: null, mesa_z: null}   # frente a la mesa de las piezas
+  UR3: {x: null, y: null, yaw_deg: null, mesa_z: null, dejar: [0.50, 0.0]}
   CARGA: {x: null, y: null, yaw_deg: null}    # sin usar si carga_dock_id = home_dock

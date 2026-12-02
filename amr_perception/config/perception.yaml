@@ -39,7 +39,8 @@ object_localizer:
     # Ajustados en C6 (2026-11-30) con la caja del tag 1: agarre centrado. ray_offset
     # incluye medio fondo de ESA caja; para otra pieza, cambia esa parte. center_offset y
     # corrige ~1 cm lateral repetible (cámara o cero de q1).
-    ray_offset: 0.04
+    # D6 (1 dic) con el cilindro de 28.5 mm: ray_offset 0.02 (agarre centrado).
+    ray_offset: 0.02
     center_offset: [0.0, -0.01, 0.0]
     # Filtro por tamaño (source detections): ancho y alto VISTOS de la caja, en m; 0 = sin
     # límite. Se mide en ~/debug_image (cm de la caja verde) y se deja ~±40 %.

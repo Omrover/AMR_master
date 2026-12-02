@@ -13,8 +13,10 @@ La lógica vive en routine.Routine (pura, probada sin ROS). Este nodo:
     TF map -> base_footprint (pose y localización);
   - ejecuta los pasos en un hilo, cancelables:
       navegar   Nav2 navigate_to_pose a zonas.yaml; CARGA con dock_robot si hay dock
-      RECOGER   move_arm scan -> detect_object -> pick_object -> place_object TO_TRAY
-      DEJAR     pick_object FROM_TRAY -> place_object TO_POSE (drop_pose) -> stow
+      RECOGER   move_arm scan -> detect_object -> pick_object -> move_arm carry
+                (con reintentos); carry: tray -> place_object TO_TRAY -> stow
+      DEJAR     place_object TO_POSE (UR3: dejar y mesa_z de zonas.yaml, o drop_pose)
+                -> stow
     con navegacion_real / brazo_simulado en false/true se simulan con un tiempo;
   - publica /mission/state para verlo desde ROS.
 Nunca publica velocidades. DETENER cancela la navegación y la acción del brazo.
@@ -104,8 +106,12 @@ class OptixBridge(Node):
         d('min_confidence', 0.5)
         d('detect_timeout_s', 5.0)
         d('scan_settle_s', 1.0)
-        d('carry', 'tray')                   # tray | gripper
-        d('drop_pose', [0.50, 0.0, 0.55])    # base_footprint, al llegar a UR3
+        d('carry', 'gripper')                # gripper | tray
+        d('carry_pose', 'carry')             # pose con la pieza en el gripper al navegar
+        d('drop_pose', [0.50, 0.0, 0.55])    # base_footprint; respaldo sin zonas.yaml UR3
+        d('grasp_height', 0.045)             # m sobre la base de la pieza (respaldo)
+        d('detect_attempts', 2)
+        d('pick_attempts', 2)
         d('arm_speed', 0.5)
         d('arm_timeout_s', 120.0)
         d('battery_low_v', 21.0)
@@ -115,7 +121,9 @@ class OptixBridge(Node):
         self.p = p
 
         self.routine = Routine()
-        self.zones = optix.read_zones(p('zonas_archivo'))
+        self.stations = optix.read_stations(p('zonas_archivo'))
+        self.zones = {n: s['pose'] for n, s in self.stations.items() if s['pose'] is not None}
+        self.held_z = None                   # z del agarre en INICIO (base_footprint)
         self.broker = self.broker_config()
         self.prefix = p('topic_prefix') or self.broker['amr_id'] or 'amr'
         self.topics = optix.topics(self.prefix)
@@ -448,39 +456,73 @@ class OptixBridge(Node):
         if self.p('brazo_simulado'):
             self.sleep(float(self.p('t_sim_brazo_s')))
             return
-        tray = self.p('carry') == 'tray'
         if task == 'RECOGER':
-            self.named('scan')
-            self.sleep(float(self.p('scan_settle_s')))
-            if not self.detect.wait_for_service(timeout_sec=5.0):
-                raise StepError('sin el servicio detect_object (¿perception.launch?)')
-            req = DetectObject.Request(target_class=self.p('piece_class'),
-                                       min_confidence=float(self.p('min_confidence')),
-                                       timeout_s=float(self.p('detect_timeout_s')))
+            self.recoger()
+        else:
+            self.dejar()
+
+    def detect_piece(self):
+        if not self.detect.wait_for_service(timeout_sec=5.0):
+            raise StepError('sin el servicio detect_object (¿perception.launch?)')
+        req = DetectObject.Request(target_class=self.p('piece_class'),
+                                   min_confidence=float(self.p('min_confidence')),
+                                   timeout_s=float(self.p('detect_timeout_s')))
+        why = 'sin respuesta'
+        for _ in range(max(1, int(self.p('detect_attempts')))):
             det = self.wait(self.detect.call_async(req),
                             float(self.p('detect_timeout_s')) + 5.0, 'detect_object')
-            if det is None or not det.success:
-                raise StepError(f'no vi la pieza: {det.message if det else "sin respuesta"}')
+            if det is not None and det.success:
+                return det
+            why = det.message if det is not None else 'sin respuesta'
+            self.sleep(0.5)
+        raise StepError(f'no vi la pieza: {why}')
+
+    def recoger(self):
+        """scan -> detectar -> agarrar; si el agarre falla (cerró sin pieza, MoveIt...),
+        otra vez desde scan, hasta pick_attempts. Un paro no se reintenta."""
+        tries = max(1, int(self.p('pick_attempts')))
+        for i in range(tries):
+            self.named('scan')
+            self.sleep(float(self.p('scan_settle_s')))
+            det = self.detect_piece()
             cls = det.detection.results[0].hypothesis.class_id if det.detection.results \
                 else self.p('piece_class')
-            self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_POSE,
-                                                       object_pose=det.pose, object_class=cls),
-                            'pick_object')
-            if tray:
-                self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_TRAY),
-                                'place_object (bandeja)')
-                self.named('stow')
-            return
-        if tray:
+            try:
+                self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_POSE,
+                                                           object_pose=det.pose,
+                                                           object_class=cls),
+                                'pick_object')
+            except StepError as e:
+                if i + 1 >= tries or 'paro' in str(e):
+                    raise
+                self.get_logger().warn(f'{e}; reintento {i + 2}/{tries} desde scan')
+                continue
+            frame = det.pose.header.frame_id
+            self.held_z = (float(det.pose.pose.position.z)
+                           if frame in ('', self.p('base_frame')) else None)
+            break
+        if self.p('carry') == 'tray':
+            self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_TRAY),
+                            'place_object (bandeja)')
+            self.named('stow')
+        elif self.p('carry_pose'):
+            self.named(self.p('carry_pose'))
+
+    def dejar(self):
+        if self.p('carry') == 'tray':
             self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_TRAY),
                             'pick_object (bandeja)')
+        (x, y, z), how = optix.place_target(self.stations, self.held_z, self.p('drop_pose'),
+                                            float(self.p('grasp_height')))
+        self.get_logger().info(f'dejar en ({x:.3f}, {y:.3f}, {z:.3f}) '
+                               f'{self.p("base_frame")}: {how}')
         pose = PoseStamped()
         pose.header.frame_id = self.p('base_frame')
-        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = \
-            (float(v) for v in self.p('drop_pose'))
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = x, y, z
         pose.pose.orientation.w = 1.0
         self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_POSE,
                                                      place_pose=pose), 'place_object (UR3)')
+        self.held_z = None
         self.named('stow')
 
     # ------------------------------------------------------------------ cierre
