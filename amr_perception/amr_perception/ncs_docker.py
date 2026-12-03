@@ -50,6 +50,8 @@ def build_command(args, server_py, model):
         '--mount', f'type=bind,src={server_py},dst=/amr/ncs_server.py,readonly',
         '--mount', f'type=bind,src={model_dir},dst=/models,readonly',
         '-e', 'LD_LIBRARY_PATH=' + OV_LIBS,
+        # stdout del contenedor en ASCII: un acento en el log tumbaba el servidor (3 dic)
+        '-e', 'PYTHONIOENCODING=utf-8',
         '-e', 'PYTHONPATH=/opt/intel/openvino/python/python3.6',
     ]
     if plugdev:

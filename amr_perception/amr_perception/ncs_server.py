@@ -48,7 +48,11 @@ VOC = ['background', 'aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'c
 
 
 def log(msg):
-    print('[ncs_server] ' + msg, flush=True)
+    # Nunca tumbar el servidor por la codificación de la terminal (3 dic: 'ó' en ASCII).
+    try:
+        print('[ncs_server] ' + msg, flush=True)
+    except UnicodeEncodeError:
+        print('[ncs_server] ' + msg.encode('ascii', 'replace').decode('ascii'), flush=True)
 
 
 # ------------------------------------------------------------------ protocolo
