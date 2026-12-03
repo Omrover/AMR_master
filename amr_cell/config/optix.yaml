@@ -41,7 +41,15 @@ optix_bridge:
     grasp_height: 0.045             # m sobre la base de la pieza, si no hay mesa_z de INICIO
     # Alturas fijas (2 dic): agarre en mesa de INICIO + altura_agarre (no la z de la cámara);
     # dejar en mesa del UR3 + altura_agarre, con la del UR3 = INICIO + ur3_sobre_inicio.
-    altura_agarre: 0.035            # cilindro de 69 mm: a la mitad
+    # 3 dic: con 0.035 los dedos llegaban al ras de la mesa (el brazo real queda ~3.5 cm
+    # abajo de lo pedido); el place usa la misma altura relativa, así que también se
+    # compensa al dejar en el UR3.
+    altura_agarre: 0.070
+    # Detecciones "fantasma" (marcas de cinta en la mesa): la cámara pone su centro al ras
+    # de la mesa; un cilindro parado queda ~3.5 cm arriba. mesa_camara_inicio = la mesa
+    # medida con la cámara (cell_teach mesa INICIO --scan, 0.549 el 3 dic); 0 = sin filtro.
+    mesa_camara_inicio: 0.549
+    pieza_min_sobre_mesa: 0.015
     mesa_inicio_z: 0.0              # 0 = mesa_z de INICIO en ~/maps/zonas.yaml (cell_teach)
     ur3_sobre_inicio: 0.058         # cinta: 630 - 572 mm; 0 = mesa_z de UR3 en zonas.yaml
     deteccion: true                 # false = plan B: agarrar en pieza_fija, sin cámara
