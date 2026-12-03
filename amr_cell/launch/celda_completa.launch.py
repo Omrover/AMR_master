@@ -27,6 +27,8 @@ Argumentos:
   require_grasp     true
   deteccion         true   (false = plan B: agarrar en pieza_fija de optix.yaml, sin cámara)
   mesa_inicio_z     0.0    (m; 0 = la de ~/maps/zonas.yaml)
+  nav_manual        false  (true = navegación asistida: teleop a cada zona y
+                            ros2 service call /optix_bridge/llegue std_srvs/srv/Trigger)
 """
 import os
 
@@ -63,6 +65,7 @@ def generate_launch_description():
         DeclareLaunchArgument('require_grasp', default_value='true'),
         DeclareLaunchArgument('deteccion', default_value='true'),
         DeclareLaunchArgument('mesa_inicio_z', default_value='0.0'),
+        DeclareLaunchArgument('nav_manual', default_value='false'),
         LogInfo(msg=['celda_completa: mapa ', arg('mapa'), ', zonas ', arg('zonas'),
                      ', celda ', arg('celda'), ', brazo_simulado ', arg('brazo_simulado'),
                      '. Logs de cada parte en ~/.ros/log; aquí habla cell_monitor.']),
@@ -90,5 +93,6 @@ def generate_launch_description():
                        ['brazo_simulado:=', arg('brazo_simulado')],
                        ['zonas_archivo:=', arg('zonas')],
                        ['deteccion:=', arg('deteccion')],
-                       ['mesa_inicio_z:=', arg('mesa_inicio_z')]], 18),
+                       ['mesa_inicio_z:=', arg('mesa_inicio_z')],
+                       ['nav_manual:=', arg('nav_manual')]], 18),
     ])

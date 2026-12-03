@@ -12,6 +12,7 @@ optix_bridge:
     client_id: ''                   # '' = TLALOC_<AMR_ID>_NUC
 
     navegacion_real: false          # false: cada traslado se simula (el robot no se mueve)
+    nav_manual: false               # true: teleop a cada zona + servicio optix_bridge/llegue
     brazo_simulado: true            # true: recoger/dejar se simulan
     t_sim_nav_s: 6.0
     t_sim_brazo_s: 4.0

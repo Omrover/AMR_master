@@ -30,6 +30,8 @@ def generate_launch_description():
         DeclareLaunchArgument('topic_prefix', default_value='',
                               description="'' = AMR_ID de credentials_file (amr1, amr2)"),
         DeclareLaunchArgument('navegacion_real', default_value='false'),
+        DeclareLaunchArgument('nav_manual', default_value='false',
+                              description='true: teleop a cada zona + servicio optix_bridge/llegue'),
         DeclareLaunchArgument('brazo_simulado', default_value='true'),
         DeclareLaunchArgument('zonas_archivo', default_value='~/maps/zonas.yaml'),
         DeclareLaunchArgument('deteccion', default_value='true',
@@ -44,6 +46,7 @@ def generate_launch_description():
              parameters=[cfg, {
                  'credentials_file': ParameterValue(creds, value_type=str),
                  'navegacion_real': ParameterValue(arg('navegacion_real'), value_type=bool),
+                 'nav_manual': ParameterValue(arg('nav_manual'), value_type=bool),
                  'brazo_simulado': ParameterValue(arg('brazo_simulado'), value_type=bool),
                  'zonas_archivo': arg('zonas_archivo'),
                  'deteccion': ParameterValue(arg('deteccion'), value_type=bool),

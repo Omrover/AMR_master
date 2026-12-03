@@ -40,6 +40,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import BatteryState, LaserScan
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from amr_cell import optix
@@ -95,6 +96,10 @@ class OptixBridge(Node):
         d('topic_prefix', '')       # '' = el AMR_ID de credentials_file (amr1, amr2), si no 'amr'
         d('client_id', '')          # '' = TLALOC_<AMR_ID>_NUC (único en el broker)
         d('navegacion_real', False)
+        # Navegación asistida (3 dic, IMU dañada): en vez de Nav2, el operador lleva el robot
+        # con teleop a la marca de la zona y confirma con el servicio optix_bridge/llegue.
+        d('nav_manual', False)
+        d('nav_manual_timeout_s', 900.0)
         d('brazo_simulado', True)
         d('t_sim_nav_s', 6.0)
         d('t_sim_brazo_s', 4.0)
@@ -177,6 +182,8 @@ class OptixBridge(Node):
         self.scan = None
         self.watch_t = 0.0
         self.watch_bad_since = None
+        self.arrived = threading.Event()
+        self.waiting_zone = None
 
         cb = ReentrantCallbackGroup()
         self.create_subscription(LlcStatus, 'llc/status', self.on_llc, LATCHED, callback_group=cb)
@@ -195,6 +202,7 @@ class OptixBridge(Node):
         self.create_subscription(LaserScan, p('reloc_scan_topic'), self.on_scan,
                                  qos_profile_sensor_data, callback_group=cb)
         self.initialpose = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+        self.create_service(Trigger, '~/llegue', self.on_llegue, callback_group=cb)
         self.clear_cm = [self.create_client(ClearEntireCostmap, s, callback_group=cb) for s in
                          ('global_costmap/clear_entirely_global_costmap',
                           'local_costmap/clear_entirely_local_costmap')]
@@ -212,7 +220,11 @@ class OptixBridge(Node):
         timers = MutuallyExclusiveCallbackGroup()   # la rutina la tocan solo estos dos
         self.create_timer(0.1, self.cycle, callback_group=timers)
         self.create_timer(0.5, self.publish_state, callback_group=timers)
-        sim = [n for n, on in (('navegación', not p('navegacion_real')),
+        if p('nav_manual'):
+            self.get_logger().warn('NAVEGACIÓN ASISTIDA: el robot se lleva con teleop a cada '
+                                   'zona y se confirma con: ros2 service call '
+                                   '/optix_bridge/llegue std_srvs/srv/Trigger')
+        sim = [n for n, on in (('navegación', not p('navegacion_real') and not p('nav_manual')),
                                ('brazo', p('brazo_simulado'))) if on]
         self.get_logger().info(
             f'optix_bridge: {self.topics["comando"]} <- Optix; SIMULADO: '
@@ -273,7 +285,7 @@ class OptixBridge(Node):
         """Con el robot quieto: alinea el último escaneo con el mapa y, si es confiable y la
         diferencia con AMCL pasa el umbral, corrige AMCL. -> (distancia m, grados) corregidos,
         o None si no corrigió."""
-        if not self.p('relocalizar') or not self.p('navegacion_real'):
+        if not self.p('relocalizar') or not self.p('navegacion_real') or self.p('nav_manual'):
             return None
         t0 = self.get_clock().now()
         self.sleep(0.4)                        # un escaneo tomado ya quieto
@@ -430,7 +442,7 @@ class OptixBridge(Node):
                 break
             if token == self.token:
                 acts += self.routine.step_done(ok, detail)
-        loc = self.loc_ok if self.p('navegacion_real') else True
+        loc = self.loc_ok if self.p('navegacion_real') and not self.p('nav_manual') else True
         acts += self.routine.tick(estop, fault, loc, level)
         self.apply(acts)
         if self.routine.changed:
@@ -447,8 +459,17 @@ class OptixBridge(Node):
         self.stations = st
         self.zones = {n: s['pose'] for n, s in st.items() if s['pose'] is not None}
 
+    def on_llegue(self, req, res):
+        zone = self.waiting_zone
+        if zone is None:
+            res.success, res.message = False, 'no hay un traslado esperando confirmación'
+            return res
+        self.arrived.set()
+        res.success, res.message = True, f'OK: el robot está en {zone}'
+        return res
+
     def zone_ok(self, zone):
-        if not self.p('navegacion_real'):
+        if not self.p('navegacion_real') or self.p('nav_manual'):
             return True
         if zone == 'CARGA' and self.p('carga_dock_id'):
             return True
@@ -640,6 +661,23 @@ class OptixBridge(Node):
                         f'move_arm {pose}')
 
     def do_nav(self, zone):
+        if self.p('nav_manual'):
+            self.arrived.clear()
+            self.waiting_zone = zone
+            self.get_logger().warn(f'NAVEGACIÓN ASISTIDA: lleva el robot a {zone} con teleop '
+                                   '(marca en el piso; la mesa a su derecha) y confirma: '
+                                   'ros2 service call /optix_bridge/llegue '
+                                   'std_srvs/srv/Trigger')
+            end = time.monotonic() + float(self.p('nav_manual_timeout_s'))
+            try:
+                while not self.arrived.is_set():
+                    if time.monotonic() > end:
+                        raise StepError(f'nadie confirmó la llegada a {zone}')
+                    self.sleep(0.1)
+            finally:
+                self.waiting_zone = None
+            self.get_logger().info(f'llegada a {zone} confirmada')
+            return
         if not self.p('navegacion_real'):
             self.sleep(float(self.p('t_sim_nav_s')))
             return
