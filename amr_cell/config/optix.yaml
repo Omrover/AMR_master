@@ -64,7 +64,7 @@ optix_bridge:
     falla_tolerancia_s: 1.5         # falla del MCU más breve no detiene la rutina (el paro sí)
     # Relocalización con el LiDAR antes de cada meta y al llegar (corrige AMCL por /initialpose)
     relocalizar: true
-    reloc_umbral_m: 0.03
+    reloc_umbral_m: 0.06            # 3 dic: reenviar la meta solo si al llegar quedó a > 6 cm
     reloc_umbral_deg: 1.5
-    reloc_reintentos: 0             # 3 dic: al llegar solo corrige AMCL (sin reenviar la meta)
+    reloc_reintentos: 1             # 3 dic: un reenvío (en INICIO quedó 17 cm lejos de la mesa sin él)
     nav_reintentos: 2               # si Nav2 falla: limpiar costmaps, relocalizar y otra vez
