@@ -55,6 +55,8 @@ optix_bridge:
     deteccion: true                 # false = plan B: agarrar en pieza_fija, sin cámara
     pieza_fija: [0.14, -0.55]
     pose_viaje: dock_view           # brazo al navegar sin pieza (dentro del robot)
+    via_regreso: [5.6, 1.9]         # 3 dic: regreso por el pasillo central (atrás patina)
+    via_ida: [5.6, 1.9]             # ida al UR3 también por el pasillo central
     acercamiento_lidar: true        # Nav2 a 15 cm de la mesa y luego acercamiento lateral con el LiDAR
     acerc_retiro_m: 0.15
     acerc_inicio_m: 0.37            # centro del robot al borde de la mesa (LiDAR), INICIO
