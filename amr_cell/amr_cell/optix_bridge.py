@@ -146,6 +146,11 @@ class OptixBridge(Node):
         d('reloc_ventana_deg', 10.0)
         d('reloc_reintentos', 2)            # reenvíos de la meta al llegar con error
         d('nav_reintentos', 1)              # si Nav2 falla: limpiar costmaps y otra vez
+        # Vigilante (3 dic, tras un choque con AMCL perdido): mientras navega, cada segundo
+        # mira qué fracción del escaneo cae sobre el mapa en la pose de AMCL; si queda por
+        # debajo de loc_min_coincidencia durante loc_perdida_s, cancela Nav2 y detiene.
+        d('loc_min_coincidencia', 0.45)
+        d('loc_perdida_s', 3.0)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.p = p
 
@@ -170,6 +175,8 @@ class OptixBridge(Node):
         self.map_msg = None
         self.matcher = None
         self.scan = None
+        self.watch_t = 0.0
+        self.watch_bad_since = None
 
         cb = ReentrantCallbackGroup()
         self.create_subscription(LlcStatus, 'llc/status', self.on_llc, LATCHED, callback_group=cb)
@@ -270,41 +277,30 @@ class OptixBridge(Node):
             return None
         t0 = self.get_clock().now()
         self.sleep(0.4)                        # un escaneo tomado ya quieto
-        with self.lock:
-            msg, m = self.map_msg, self.matcher
-        if msg is None:
-            self.get_logger().warn('relocalizar: sin /map')
-            return None
-        if m is None:
-            m = rl.MapMatcher.from_msg(msg)
-            with self.lock:
-                self.matcher = m
         scan = self.scan
         if scan is None or Time.from_msg(scan.header.stamp) < t0:
             self.sleep(0.4)
             scan = self.scan
-        if scan is None:
-            self.get_logger().warn(f'relocalizar: sin {self.p("reloc_scan_topic")}')
+        got = None
+        for _ in range(5):                     # la TF del instante del escaneo tarda un poco
+            got = self.scan_vs_map(scan)
+            if got is not None:
+                break
+            self.sleep(0.1)
+        if got is None:
+            self.get_logger().warn('relocalizar: sin /map, escaneo o TF')
             return None
-        try:
-            tl = self.tf.lookup_transform(self.p('base_frame'), scan.header.frame_id, Time())
-            tb = self.tf.lookup_transform(self.p('map_frame'), self.p('base_frame'),
-                                          Time.from_msg(scan.header.stamp),
-                                          timeout=Duration(seconds=0.5))
-        except TransformException as e:
-            self.get_logger().warn(f'relocalizar: sin TF ({e})')
-            return None
-        laser = (tl.transform.translation.x, tl.transform.translation.y,
-                 yaw_of(tl.transform.rotation))
-        amcl = (tb.transform.translation.x, tb.transform.translation.y,
-                yaw_of(tb.transform.rotation))
-        pts = rl.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
-                             scan.range_min, scan.range_max, laser)
+        amcl, pts, m = got
         res = m.match(pts, amcl, float(self.p('reloc_ventana_m')),
                       float(self.p('reloc_ventana_deg')))
         ok, txt = rl.verdict(res)
         _, _, dist, dyaw = rl.correction(amcl, res['pose'])
         if not ok:
+            if res['prior_inliers'] < float(self.p('loc_min_coincidencia')):
+                raise StepError(f'localización perdida ({why}): solo '
+                                f'{res["prior_inliers"] * 100:.0f} % del LiDAR coincide con el '
+                                'mapa y no encuentro la pose cerca; no navego (relocalizar con '
+                                'cell_teach localizar --pose X Y YAW)')
             self.get_logger().warn(f'relocalizar ({why}): no corrijo, {txt}')
             return None
         if dist < float(self.p('reloc_umbral_m')) and abs(dyaw) < float(self.p('reloc_umbral_deg')):
@@ -536,16 +532,75 @@ class OptixBridge(Node):
             self.check_cancel()
             time.sleep(0.05)
 
-    def wait(self, fut, timeout, what):
+    def wait(self, fut, timeout, what, watch=None):
         end = time.monotonic() + timeout
         while not fut.done():
             self.check_cancel()
+            if watch is not None:
+                watch()
             if time.monotonic() > end:
                 raise StepError(f'{what}: sin respuesta en {timeout:.0f} s')
             time.sleep(0.02)
         return fut.result()
 
-    def action(self, client, goal, what, timeout):
+    def get_matcher(self):
+        with self.lock:
+            msg, m = self.map_msg, self.matcher
+        if msg is None:
+            return None
+        if m is None:
+            m = rl.MapMatcher.from_msg(msg)
+            with self.lock:
+                self.matcher = m
+        return m
+
+    def scan_vs_map(self, scan):
+        """(pose de AMCL, puntos del escaneo en base, matcher) en el instante del escaneo;
+        None si falta algo."""
+        m = self.get_matcher()
+        if m is None or scan is None:
+            return None
+        try:
+            tl = self.tf.lookup_transform(self.p('base_frame'), scan.header.frame_id, Time())
+            tb = self.tf.lookup_transform(self.p('map_frame'), self.p('base_frame'),
+                                          Time.from_msg(scan.header.stamp))
+        except TransformException:
+            return None
+        laser = (tl.transform.translation.x, tl.transform.translation.y,
+                 yaw_of(tl.transform.rotation))
+        amcl = (tb.transform.translation.x, tb.transform.translation.y,
+                yaw_of(tb.transform.rotation))
+        pts = rl.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
+                             scan.range_min, scan.range_max, laser)
+        return amcl, pts, m
+
+    def nav_watch(self):
+        """Llamado ~cada 20 ms mientras Nav2 trabaja; revisa una vez por segundo."""
+        now = time.monotonic()
+        if now - self.watch_t < 1.0:
+            return
+        self.watch_t = now
+        got = self.scan_vs_map(self.scan)
+        if got is None:
+            return
+        amcl, pts, m = got
+        if len(pts) < 40:
+            return
+        _, inl = m.cost(pts, amcl)
+        if inl >= float(self.p('loc_min_coincidencia')):
+            self.watch_bad_since = None
+            return
+        if self.watch_bad_since is None:
+            self.watch_bad_since = now
+            self.get_logger().warn(f'localización dudosa: solo {inl * 100:.0f} % del LiDAR '
+                                   'coincide con el mapa')
+        elif now - self.watch_bad_since >= float(self.p('loc_perdida_s')):
+            self.watch_bad_since = None
+            raise StepError(f'localización perdida: solo {inl * 100:.0f} % del LiDAR coincide '
+                            f'con el mapa por {float(self.p("loc_perdida_s")):.0f} s; detengo '
+                            'la navegación (relocalizar con cell_teach localizar)')
+
+    def action(self, client, goal, what, timeout, watch=None):
         if not client.wait_for_server(timeout_sec=5.0):
             raise StepError(f'sin la acción {what}')
         gh = self.wait(client.send_goal_async(goal), 10.0, what)
@@ -557,7 +612,10 @@ class OptixBridge(Node):
             gh.cancel_goal_async()
             raise Cancelled()
         try:
-            res = self.wait(gh.get_result_async(), timeout, what)
+            res = self.wait(gh.get_result_async(), timeout, what, watch)
+        except StepError:
+            gh.cancel_goal_async()             # p. ej. el vigilante: que Nav2 se detenga
+            raise
         finally:
             st.gh = None
         self.check_cancel()
@@ -606,7 +664,9 @@ class OptixBridge(Node):
         resends = 0
         while True:
             goal.pose.header.stamp = self.get_clock().now().to_msg()
-            res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')))
+            self.watch_bad_since = None
+            res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')),
+                              watch=self.nav_watch if self.p('relocalizar') else None)
             if res.status != GoalStatus.STATUS_SUCCEEDED:
                 fails += 1
                 if fails > int(self.p('nav_reintentos')):

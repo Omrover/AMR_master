@@ -80,3 +80,17 @@ def test_scan_points_to_base_frame():
     assert pts.shape == (2, 2)
     assert np.allclose(pts[0], [0.2, 1.0], atol=1e-9)
     assert np.allclose(pts[1], [0.2, -2.0], atol=1e-9)
+
+
+def test_good_amcl_pose_is_kept_with_any_window():
+    """Con ventana 0.25 (no múltiplo del paso) la rejilla vieja no pasaba por la pose de
+    AMCL y un AMCL ya correcto salía como 'no mejora'."""
+    g, res, o = room()
+    m = rl.MapMatcher(g, res, o)
+    true = (1.17, 0.05, math.radians(-2.0))
+    pts = fake_scan(g, res, o, true)
+    r = m.match(pts, true, xy_win=0.25, yaw_win_deg=10.0)
+    ok, why = rl.verdict(r)
+    assert ok, why
+    _, _, d, dyaw = rl.correction(true, r['pose'])
+    assert d < 0.015 and abs(dyaw) < 0.5
