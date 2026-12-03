@@ -186,6 +186,43 @@ def write_station(path, name, **fields):
     return zone
 
 
+def table_heights(stations, inicio_z=0.0, ur3_over_inicio=0.0):
+    """(mesa de INICIO, mesa del UR3) en base_footprint, o None si no se sabe.
+
+    INICIO: inicio_z si es > 0 (fijo), si no `mesa_z` de INICIO en zonas.yaml.
+    UR3: INICIO + ur3_over_inicio si es > 0 (la diferencia medida con cinta: solo hace falta
+    conocer una mesa), si no `mesa_z` de UR3 en zonas.yaml."""
+    ini = float(inicio_z) if inicio_z and inicio_z > 0.0 \
+        else (stations.get('INICIO') or {}).get('mesa_z')
+    if ur3_over_inicio and ur3_over_inicio > 0.0:
+        ur3 = ini + float(ur3_over_inicio) if ini is not None else None
+    else:
+        ur3 = (stations.get('UR3') or {}).get('mesa_z')
+    return ini, ur3
+
+
+def pick_point(cam_xyz, mesa_inicio, altura, fixed_xy=None):
+    """Punto de agarre en base_footprint -> ((x, y, z), explicación) o None.
+
+    x, y: los de la cámara, o fixed_xy (plan B sin detección). z: mesa de INICIO + altura
+    (la pieza siempre está parada en esa mesa: no depende de la calibración de la cámara);
+    sin mesa conocida, la z de la cámara."""
+    if fixed_xy is not None:
+        x, y = float(fixed_xy[0]), float(fixed_xy[1])
+        src = 'posición fija'
+    elif cam_xyz is not None:
+        x, y = float(cam_xyz[0]), float(cam_xyz[1])
+        src = 'cámara'
+    else:
+        return None
+    if mesa_inicio is not None:
+        return (x, y, mesa_inicio + float(altura)), \
+            f'x, y de {src}; z = mesa {mesa_inicio:.3f} + {float(altura) * 100:.1f} cm'
+    if cam_xyz is None:
+        return None
+    return (x, y, float(cam_xyz[2])), f'x, y, z de {src} (sin mesa de INICIO)'
+
+
 def place_target(stations, held_z, drop_pose, grasp_height):
     """Dónde dejar la pieza al llegar a UR3, en base_footprint -> ((x, y, z), explicación).
 

@@ -25,6 +25,8 @@ Argumentos:
   backend           ncs    (opencv = el mismo modelo en el CPU)
   rviz              true
   require_grasp     true
+  deteccion         true   (false = plan B: agarrar en pieza_fija de optix.yaml, sin cámara)
+  mesa_inicio_z     0.0    (m; 0 = la de ~/maps/zonas.yaml)
 """
 import os
 
@@ -59,6 +61,8 @@ def generate_launch_description():
         DeclareLaunchArgument('backend', default_value='ncs'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('require_grasp', default_value='true'),
+        DeclareLaunchArgument('deteccion', default_value='true'),
+        DeclareLaunchArgument('mesa_inicio_z', default_value='0.0'),
         LogInfo(msg=['celda_completa: mapa ', arg('mapa'), ', zonas ', arg('zonas'),
                      ', celda ', arg('celda'), ', brazo_simulado ', arg('brazo_simulado'),
                      '. Logs de cada parte en ~/.ros/log; aquí habla cell_monitor.']),
@@ -84,5 +88,7 @@ def generate_launch_description():
                        ['sim:=', sim_broker],
                        ['navegacion_real:=', arg('navegacion_real')],
                        ['brazo_simulado:=', arg('brazo_simulado')],
-                       ['zonas_archivo:=', arg('zonas')]], 18),
+                       ['zonas_archivo:=', arg('zonas')],
+                       ['deteccion:=', arg('deteccion')],
+                       ['mesa_inicio_z:=', arg('mesa_inicio_z')]], 18),
     ])

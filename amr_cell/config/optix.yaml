@@ -38,6 +38,13 @@ optix_bridge:
     carry_pose: carry               # arm_server.yaml: TCP (0.30, 0, 0.72), gripper horizontal
     drop_pose: [0.50, 0.0, 0.55]    # respaldo (base_footprint) sin zonas.yaml de UR3
     grasp_height: 0.045             # m sobre la base de la pieza, si no hay mesa_z de INICIO
+    # Alturas fijas (2 dic): agarre en mesa de INICIO + altura_agarre (no la z de la cámara);
+    # dejar en mesa del UR3 + altura_agarre, con la del UR3 = INICIO + ur3_sobre_inicio.
+    altura_agarre: 0.035            # cilindro de 69 mm: a la mitad
+    mesa_inicio_z: 0.0              # 0 = mesa_z de INICIO en ~/maps/zonas.yaml (cell_teach)
+    ur3_sobre_inicio: 0.058         # cinta: 630 - 572 mm; 0 = mesa_z de UR3 en zonas.yaml
+    deteccion: true                 # false = plan B: agarrar en pieza_fija, sin cámara
+    pieza_fija: [0.62, 0.0]         # m en base_footprint (marcar ese punto en la mesa)
     arm_speed: 0.5
     arm_timeout_s: 120.0
 
