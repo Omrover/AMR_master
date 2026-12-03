@@ -245,6 +245,26 @@ def place_target(stations, held_z, drop_pose, grasp_height):
     return (x, y, mesa + h), how
 
 
+class Sostenida:
+    """Filtro de fallas breves: update() da True solo cuando la condición lleva al menos
+    `grace` s seguida. Ej.: la RoboClaw 128 deja de contestar ~0.3 s al arrancar los
+    motores (caída de tensión) y el MCU la marca en falla; se recupera sola."""
+
+    def __init__(self):
+        self.since = None
+
+    def update(self, active, now, grace):
+        if not active:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        return now - self.since >= float(grace)
+
+    def age(self, now):
+        return 0.0 if self.since is None else now - self.since
+
+
 def battery_level(volt, low_v, critical_v):
     """Tensión de la LiPo -> 'OK', 'BAJA', 'CRITICA' o 'SIN_DATO'."""
     if volt is None or not math.isfinite(volt) or volt <= 0.0:

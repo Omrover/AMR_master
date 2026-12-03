@@ -51,3 +51,4 @@ optix_bridge:
     battery_low_v: 21.0             # 6S: BAJA -> termina la entrega y va a CARGA
     battery_critical_v: 19.8        # CRITICA -> deja de navegar y va a CARGA
     status_stale_s: 3.0             # /llc/status llega a 2 Hz
+    falla_tolerancia_s: 1.5         # falla del MCU más breve no detiene la rutina (el paro sí)
