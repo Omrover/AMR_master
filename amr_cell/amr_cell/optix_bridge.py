@@ -112,6 +112,13 @@ class OptixBridge(Node):
         d('grasp_height', 0.045)             # m sobre la base de la pieza (respaldo)
         d('detect_attempts', 2)
         d('pick_attempts', 2)
+        # Alturas fijas (2 dic): el agarre va a mesa de INICIO + altura_agarre, sin usar la z
+        # de la cámara; la mesa del UR3 = INICIO + ur3_sobre_inicio (cinta: 630 - 572 mm).
+        d('altura_agarre', 0.035)            # m sobre la mesa (cilindro de 69 mm: la mitad)
+        d('mesa_inicio_z', 0.0)              # m en base_footprint; 0 = mesa_z de zonas.yaml
+        d('ur3_sobre_inicio', 0.058)         # m; 0 = mesa_z de UR3 en zonas.yaml
+        d('deteccion', True)                 # false = plan B: agarrar en pieza_fija
+        d('pieza_fija', [0.62, 0.0])         # m en base_footprint (con deteccion: false)
         d('arm_speed', 0.5)
         d('arm_timeout_s', 120.0)
         d('battery_low_v', 21.0)
@@ -275,6 +282,8 @@ class OptixBridge(Node):
             if not cmd:
                 continue                       # Optix puede mandar otros tags
             self.get_logger().info(f'Optix: {cmd} {zone}'.strip())
+            if cmd in ('INICIAR', 'IR_A'):
+                self.reload_zones()            # lo enseñado con cell_teach, sin reiniciar
             acts += self.routine.command(cmd, zone, blocked=blocked, battery=level,
                                          zone_ok=self.zone_ok)
         while True:
@@ -289,6 +298,17 @@ class OptixBridge(Node):
         self.apply(acts)
         if self.routine.changed:
             self.publish_state()
+
+    def reload_zones(self):
+        try:
+            st = optix.read_stations(self.p('zonas_archivo'))
+        except Exception as e:  # noqa: BLE001 - un yaml roto no tumba el nodo
+            self.get_logger().warn(f'no pude leer {self.p("zonas_archivo")}: {e}')
+            return
+        if st != self.stations:
+            self.get_logger().info('zonas.yaml cambió: recargado')
+        self.stations = st
+        self.zones = {n: s['pose'] for n, s in st.items() if s['pose'] is not None}
 
     def zone_ok(self, zone):
         if not self.p('navegacion_real'):
@@ -477,29 +497,58 @@ class OptixBridge(Node):
             self.sleep(0.5)
         raise StepError(f'no vi la pieza: {why}')
 
+    def mesas(self):
+        return optix.table_heights(self.stations, float(self.p('mesa_inicio_z')),
+                                   float(self.p('ur3_sobre_inicio')))
+
     def recoger(self):
-        """scan -> detectar -> agarrar; si el agarre falla (cerró sin pieza, MoveIt...),
-        otra vez desde scan, hasta pick_attempts. Un paro no se reintenta."""
+        """scan -> detectar -> agarrar a la altura fija; si el agarre falla (cerró sin
+        pieza, MoveIt...), otra vez desde scan, hasta pick_attempts. Un paro no se
+        reintenta. Con deteccion: false (plan B), agarra en pieza_fija sin cámara."""
         tries = max(1, int(self.p('pick_attempts')))
+        mesa, _ = self.mesas()
+        altura = float(self.p('altura_agarre'))
         for i in range(tries):
-            self.named('scan')
-            self.sleep(float(self.p('scan_settle_s')))
-            det = self.detect_piece()
-            cls = det.detection.results[0].hypothesis.class_id if det.detection.results \
-                else self.p('piece_class')
+            cam, cls = None, self.p('piece_class')
+            if self.p('deteccion'):
+                self.named('scan')
+                self.sleep(float(self.p('scan_settle_s')))
+                det = self.detect_piece()
+                if det.pose.header.frame_id not in ('', self.p('base_frame')):
+                    raise StepError(f'detect_object respondió en {det.pose.header.frame_id}, '
+                                    f'no en {self.p("base_frame")}')
+                pp = det.pose.pose.position
+                cam = (pp.x, pp.y, pp.z)
+                if det.detection.results:
+                    cls = det.detection.results[0].hypothesis.class_id
+                if mesa is None and pp.z < 0.30:
+                    raise StepError(f'la pieza salió en z = {pp.z:.3f}: no agarro (sin '
+                                    'mesa_z de INICIO; cell_teach mesa INICIO)')
+            got = optix.pick_point(cam, mesa, altura,
+                                   None if self.p('deteccion') else self.p('pieza_fija'))
+            if got is None:
+                raise StepError('sin punto de agarre (ni cámara ni pieza_fija)')
+            (x, y, z), how = got
+            if cam is not None and mesa is not None and abs(cam[2] - z) > 0.05:
+                self.get_logger().warn(f'la cámara puso la pieza en z = {cam[2]:.3f} y agarro '
+                                       f'en {z:.3f}: ¿brazo mal calibrado?')
+            self.get_logger().info(f'agarrar en ({x:.3f}, {y:.3f}, {z:.3f}) '
+                                   f'{self.p("base_frame")}: {how}')
+            target = PoseStamped()
+            target.header.frame_id = self.p('base_frame')
+            target.pose.position.x, target.pose.position.y, target.pose.position.z = x, y, z
+            target.pose.orientation.w = 1.0
             try:
                 self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_POSE,
-                                                           object_pose=det.pose,
+                                                           object_pose=target,
                                                            object_class=cls),
                                 'pick_object')
             except StepError as e:
                 if i + 1 >= tries or 'paro' in str(e):
                     raise
-                self.get_logger().warn(f'{e}; reintento {i + 2}/{tries} desde scan')
+                self.get_logger().warn(f'{e}; reintento {i + 2}/{tries}')
                 continue
-            frame = det.pose.header.frame_id
-            self.held_z = (float(det.pose.pose.position.z)
-                           if frame in ('', self.p('base_frame')) else None)
+            self.held_z = z
             break
         if self.p('carry') == 'tray':
             self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_TRAY),
@@ -512,7 +561,11 @@ class OptixBridge(Node):
         if self.p('carry') == 'tray':
             self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_TRAY),
                             'pick_object (bandeja)')
-        (x, y, z), how = optix.place_target(self.stations, self.held_z, self.p('drop_pose'),
+        mesa_i, mesa_u = self.mesas()
+        st = dict(self.stations)
+        st['INICIO'] = dict(st.get('INICIO') or {}, mesa_z=mesa_i)
+        st['UR3'] = dict(st.get('UR3') or {}, mesa_z=mesa_u)
+        (x, y, z), how = optix.place_target(st, self.held_z, self.p('drop_pose'),
                                             float(self.p('grasp_height')))
         self.get_logger().info(f'dejar en ({x:.3f}, {y:.3f}, {z:.3f}) '
                                f'{self.p("base_frame")}: {how}')

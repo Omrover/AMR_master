@@ -91,3 +91,25 @@ def test_edge_height_of_a_table_seen_grazing():
     z, n, x_edge, tall = res
     assert abs(x_edge - 0.43) < 0.005 and abs(z - 0.68) < 0.005 and tall > 0.05
     assert surface_height(depth, k, t, (0.50, 0.0), radius=0.05, step=1) is None
+
+
+def test_fixed_heights_for_the_final_test():
+    st = {'INICIO': {'pose': None, 'mesa_z': 0.60, 'dejar': None},
+          'UR3': {'pose': None, 'mesa_z': 0.70, 'dejar': (0.64, 0.0)}}
+    assert optix.table_heights(st) == (0.60, 0.70)
+    ini, ur3 = optix.table_heights(st, 0.572, 0.058)        # fija + diferencia de cinta
+    assert ini == 0.572 and abs(ur3 - 0.630) < 1e-9
+    ini, ur3 = optix.table_heights(st, 0.0, 0.058)          # INICIO de zonas.yaml
+    assert ini == 0.60 and abs(ur3 - 0.658) < 1e-9
+    assert optix.table_heights({}, 0.0, 0.058) == (None, None)
+    # agarre: z de la mesa, no de la cámara (la cámara dice 0.55: calibración chueca)
+    (x, y, z), how = optix.pick_point((0.61, 0.02, 0.55), 0.572, 0.035)
+    assert (x, y) == (0.61, 0.02) and abs(z - 0.607) < 1e-9 and 'mesa' in how
+    (x, y, z), _ = optix.pick_point(None, 0.572, 0.035, fixed_xy=[0.62, 0.0])
+    assert (x, y) == (0.62, 0.0) and abs(z - 0.607) < 1e-9
+    assert optix.pick_point((0.6, 0.0, 0.66), None, 0.035)[0] == (0.6, 0.0, 0.66)
+    assert optix.pick_point(None, None, 0.035) is None
+    # dejar: mesa del UR3 + la misma altura del agarre
+    st2 = {'INICIO': {'mesa_z': 0.572}, 'UR3': {'mesa_z': 0.630, 'dejar': (0.64, 0.0)}}
+    (x, y, z), _ = optix.place_target(st2, 0.607, [0.5, 0.0, 0.55], 0.045)
+    assert (x, y) == (0.64, 0.0) and abs(z - 0.665) < 1e-9
