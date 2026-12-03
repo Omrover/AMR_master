@@ -1,9 +1,16 @@
 """cell_teach: enseñar con el robot las posiciones fijas de la celda (en zonas.yaml).
 
+    ros2 run amr_cell cell_teach localizar            # corrige AMCL con el LiDAR (/initialpose)
+    ros2 run amr_cell cell_teach localizar --pose 0 0 0   # robot en la marca de arranque
     ros2 run amr_cell cell_teach zona INICIO          # pose actual del robot (map) = INICIO
-    ros2 run amr_cell cell_teach mesa INICIO --scan   # altura de la mesa frente al robot
-    ros2 run amr_cell cell_teach mesa UR3 --scan --x 0.50 --y 0.0   # y dónde dejar la pieza
+    ros2 run amr_cell cell_teach mesa INICIO --scan   # altura de la mesa al lado (-y) del robot
+    ros2 run amr_cell cell_teach mesa UR3 --scan --x 0.14 --y -0.50   # y dónde dejar la pieza
     ros2 run amr_cell cell_teach ver                  # lo guardado y qué tan lejos está cada zona
+
+`localizar` alinea un escaneo del LiDAR con el mapa cerca de la pose de AMCL (o de --pose) y,
+si el ajuste es bueno, se la manda a AMCL por /initialpose. Usarlo con el robot quieto,
+después de la 2D Pose Estimate o en vez de ella (robot en la marca de arranque: --pose 0 0 0).
+Desde el 3 dic la scan mira al lado -y del robot (q1 = 90°): las mesas quedan a su derecha.
 
 `zona` promedia la TF map -> base_footprint ~1.5 s (el robot quieto y localizado).
 `mesa` mide con la profundidad, con el brazo en scan (--scan lo lleva), la superficie
@@ -94,16 +101,97 @@ def mat_from_tf(tf):
     return m
 
 
+def localize_cmd(node, buf, spin, a):
+    """cell_teach localizar: ver/corregir la pose de AMCL con el LiDAR."""
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from nav_msgs.msg import OccupancyGrid
+    from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
+                           qos_profile_sensor_data)
+    from rclpy.time import Time
+    from sensor_msgs.msg import LaserScan
+    from tf2_ros import TransformException
+
+    from amr_cell import relocalize as rl
+
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                         reliability=ReliabilityPolicy.RELIABLE)
+    maps, scans = [], []
+    node.create_subscription(OccupancyGrid, '/map', maps.append, latched)
+    node.create_subscription(LaserScan, a.scan_topic, scans.append, qos_profile_sensor_data)
+    pub = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+    end = time.monotonic() + 8.0
+    while (not maps or len(scans) < 3) and time.monotonic() < end:
+        spin(0.1)
+    if not maps or not scans:
+        print(f'sin /map o {a.scan_topic} en 8 s (¿localization.launch y el LiDAR?)')
+        return 1
+    spin(0.5)                        # que la TF alcance al último escaneo
+    tb, err = None, None
+    for scan in reversed(scans[-10:]):
+        try:
+            tl = buf.lookup_transform(a.base_frame, scan.header.frame_id, Time())
+            tb = buf.lookup_transform(a.map_frame, a.base_frame,
+                                      Time.from_msg(scan.header.stamp))
+            break
+        except TransformException as e:
+            err = e
+    if tb is None:
+        print(f'sin TF para el escaneo: {err}')
+        return 1
+    q = tl.transform.rotation
+    laser = (tl.transform.translation.x, tl.transform.translation.y,
+             math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+    q = tb.transform.rotation
+    amcl = (tb.transform.translation.x, tb.transform.translation.y,
+            math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+    prior = amcl if a.pose is None else (a.pose[0], a.pose[1], math.radians(a.pose[2]))
+    pts = rl.scan_points(scan.ranges, scan.angle_min, scan.angle_increment, scan.range_min,
+                         scan.range_max, laser)
+    m = rl.MapMatcher.from_msg(maps[-1])
+    res = m.match(pts, prior, a.ventana, a.grados)
+    x, y, yaw = res['pose']
+    dx, dy, d, dyaw = rl.correction(amcl, res['pose'])
+    print(f'AMCL:  ({amcl[0]:.3f}, {amcl[1]:.3f}, {math.degrees(amcl[2]):.1f}°)  '
+          f'{res["prior_inliers"] * 100:.0f} % de los puntos sobre el mapa'
+          if a.pose is None else f'buscando cerca de {a.pose}')
+    print(f'LiDAR: ({x:.3f}, {y:.3f}, {math.degrees(yaw):.1f}°)  '
+          f'{res["inliers"] * 100:.0f} % de los puntos sobre el mapa')
+    print(f'diferencia con AMCL: {d * 100:.1f} cm, {dyaw:+.1f}°')
+    ok, why = rl.verdict(res)
+    if not ok:
+        print(f'no corrijo: {why}')
+        return 1
+    if a.solo_ver:
+        return 0
+    msg = PoseWithCovarianceStamped()
+    msg.header.frame_id = a.map_frame
+    msg.header.stamp = scan.header.stamp
+    msg.pose.pose.position.x, msg.pose.pose.position.y = x, y
+    msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+    msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+    cov = [0.0] * 36
+    cov[0] = cov[7] = 0.03 ** 2
+    cov[35] = math.radians(2.0) ** 2
+    msg.pose.covariance = cov
+    end = time.monotonic() + 3.0
+    while pub.get_subscription_count() == 0 and time.monotonic() < end:
+        spin(0.1)
+    pub.publish(msg)
+    spin(0.5)
+    print('AMCL corregido (/initialpose)')
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('que', choices=['zona', 'mesa', 'ver'])
+    ap.add_argument('que', choices=['zona', 'mesa', 'ver', 'localizar'])
     ap.add_argument('zona_nombre', nargs='?', default='', help='INICIO, UR3 o CARGA')
     ap.add_argument('--archivo', default='~/maps/zonas.yaml')
     ap.add_argument('--map-frame', default='map')
     ap.add_argument('--base-frame', default='base_footprint')
-    ap.add_argument('--x', type=float, default=0.50, help='m en base_footprint (mesa)')
-    ap.add_argument('--y', type=float, default=0.0)
+    ap.add_argument('--x', type=float, default=0.14, help='m en base_footprint (mesa)')
+    ap.add_argument('--y', type=float, default=-0.50, help='m (la scan mira a -y)')
     ap.add_argument('--radio', type=float, default=0.06, help='m alrededor de (x, y)')
     ap.add_argument('--scan', action='store_true', help='llevar el brazo a scan antes de medir')
     ap.add_argument('--borde', action='store_true',
@@ -112,9 +200,15 @@ def main(argv=None):
                     help='mesa: mesa_z a mano (m en base_footprint), sin medir')
     ap.add_argument('--depth-topic', default='/camera/depth/image_raw')
     ap.add_argument('--info-topic', default='/camera/color/camera_info')
+    ap.add_argument('--pose', type=float, nargs=3, default=None, metavar=('X', 'Y', 'YAW_DEG'),
+                    help='localizar: buscar cerca de esta pose (map) en vez de la de AMCL')
+    ap.add_argument('--ventana', type=float, default=0.30, help='localizar: ± m')
+    ap.add_argument('--grados', type=float, default=12.0, help='localizar: ± grados')
+    ap.add_argument('--solo-ver', action='store_true', help='localizar: no publicar')
+    ap.add_argument('--scan-topic', default='/scan_filtered')
     a = ap.parse_args(argv)
     name = a.zona_nombre.upper()
-    if a.que != 'ver' and name not in optix.ZONES:
+    if a.que not in ('ver', 'localizar') and name not in optix.ZONES:
         ap.error(f'zona: una de {", ".join(optix.ZONES)}')
 
     import rclpy
@@ -144,6 +238,8 @@ def main(argv=None):
     rc = 0
     try:
         spin(2.0)                    # que el buffer de TF tenga ~2 s de las dos cadenas
+        if a.que == 'localizar':
+            return localize_cmd(node, buf, spin, a)
         if a.que == 'ver':
             st = optix.read_stations(a.archivo)
             rx = None

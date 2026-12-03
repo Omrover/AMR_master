@@ -28,19 +28,22 @@ import time
 
 import rclpy
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import DockRobot, NavigateToPose, UndockRobot
+from nav2_msgs.srv import ClearEntireCostmap
+from nav_msgs.msg import OccupancyGrid
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import BatteryState
+from sensor_msgs.msg import BatteryState, LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from amr_cell import optix
+from amr_cell import relocalize as rl
 from amr_cell.mqtt_support import make_client
 from amr_cell.routine import Routine
 from amr_interfaces.action import MoveArm, PickObject, PlaceObject
@@ -108,7 +111,10 @@ class OptixBridge(Node):
         d('scan_settle_s', 1.0)
         d('carry', 'gripper')                # gripper | tray
         d('carry_pose', 'carry')             # pose con la pieza en el gripper al navegar
-        d('drop_pose', [0.50, 0.0, 0.55])    # base_footprint; respaldo sin zonas.yaml UR3
+        d('drop_pose', [0.14, -0.50, 0.55])  # base_footprint; respaldo sin zonas.yaml UR3
+        # 3 dic: las mesas quedan a la DERECHA del robot (-y) y la scan mira hacia allá
+        # (q1 = 90°); al UR3 también pasa por scan antes de dejar (camino conocido).
+        d('scan_antes_de_dejar', True)
         d('grasp_height', 0.045)             # m sobre la base de la pieza (respaldo)
         d('detect_attempts', 2)
         d('pick_attempts', 2)
@@ -118,7 +124,7 @@ class OptixBridge(Node):
         d('mesa_inicio_z', 0.0)              # m en base_footprint; 0 = mesa_z de zonas.yaml
         d('ur3_sobre_inicio', 0.058)         # m; 0 = mesa_z de UR3 en zonas.yaml
         d('deteccion', True)                 # false = plan B: agarrar en pieza_fija
-        d('pieza_fija', [0.62, 0.0])         # m en base_footprint (con deteccion: false)
+        d('pieza_fija', [0.14, -0.55])       # m en base_footprint (con deteccion: false)
         d('arm_speed', 0.5)
         d('arm_timeout_s', 120.0)
         d('battery_low_v', 21.0)
@@ -128,6 +134,18 @@ class OptixBridge(Node):
         # rutina: la RoboClaw 128 se pierde ~0.3 s al arrancar y vuelve sola (3 dic). El paro
         # de emergencia no se filtra: detiene siempre al instante.
         d('falla_tolerancia_s', 1.5)
+        # Relocalización con el LiDAR (3 dic): AMCL arrastraba ~7° y 13 cm de error y el robot
+        # llegaba girado o "dentro" de la mesa (Start occupied). Con el robot quieto, antes de
+        # cada meta y al llegar, se alinea un escaneo con el mapa; si la corrección es buena y
+        # mayor que el umbral se le manda a AMCL (/initialpose) y, al llegar, se reenvía la meta.
+        d('relocalizar', True)
+        d('reloc_scan_topic', 'scan_filtered')
+        d('reloc_umbral_m', 0.03)
+        d('reloc_umbral_deg', 1.5)
+        d('reloc_ventana_m', 0.25)
+        d('reloc_ventana_deg', 10.0)
+        d('reloc_reintentos', 2)            # reenvíos de la meta al llegar con error
+        d('nav_reintentos', 1)              # si Nav2 falla: limpiar costmaps y otra vez
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.p = p
 
@@ -149,6 +167,9 @@ class OptixBridge(Node):
         self.docked = False
         self.fault_filter = optix.Sostenida()
         self.fault_noted = False
+        self.map_msg = None
+        self.matcher = None
+        self.scan = None
 
         cb = ReentrantCallbackGroup()
         self.create_subscription(LlcStatus, 'llc/status', self.on_llc, LATCHED, callback_group=cb)
@@ -163,6 +184,13 @@ class OptixBridge(Node):
         self.pick = ActionClient(self, PickObject, 'pick_object', callback_group=cb)
         self.place = ActionClient(self, PlaceObject, 'place_object', callback_group=cb)
         self.detect = self.create_client(DetectObject, 'detect_object', callback_group=cb)
+        self.create_subscription(OccupancyGrid, 'map', self.on_map, LATCHED, callback_group=cb)
+        self.create_subscription(LaserScan, p('reloc_scan_topic'), self.on_scan,
+                                 qos_profile_sensor_data, callback_group=cb)
+        self.initialpose = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+        self.clear_cm = [self.create_client(ClearEntireCostmap, s, callback_group=cb) for s in
+                         ('global_costmap/clear_entirely_global_costmap',
+                          'local_costmap/clear_entirely_local_costmap')]
         self.mission_pub = self.create_publisher(MissionState, 'mission/state', LATCHED)
 
         # Pasos: cada uno en su hilo con su Step; el token descarta resultados de pasos
@@ -226,6 +254,87 @@ class OptixBridge(Node):
     def on_llc(self, msg):
         with self.lock:
             self.llc, self.t_llc = msg, time.monotonic()
+
+    def on_map(self, msg):
+        with self.lock:
+            self.map_msg, self.matcher = msg, None      # el matcher se arma al usarlo
+
+    def on_scan(self, msg):
+        self.scan = msg
+
+    def relocalize(self, why):
+        """Con el robot quieto: alinea el último escaneo con el mapa y, si es confiable y la
+        diferencia con AMCL pasa el umbral, corrige AMCL. -> (distancia m, grados) corregidos,
+        o None si no corrigió."""
+        if not self.p('relocalizar') or not self.p('navegacion_real'):
+            return None
+        t0 = self.get_clock().now()
+        self.sleep(0.4)                        # un escaneo tomado ya quieto
+        with self.lock:
+            msg, m = self.map_msg, self.matcher
+        if msg is None:
+            self.get_logger().warn('relocalizar: sin /map')
+            return None
+        if m is None:
+            m = rl.MapMatcher.from_msg(msg)
+            with self.lock:
+                self.matcher = m
+        scan = self.scan
+        if scan is None or Time.from_msg(scan.header.stamp) < t0:
+            self.sleep(0.4)
+            scan = self.scan
+        if scan is None:
+            self.get_logger().warn(f'relocalizar: sin {self.p("reloc_scan_topic")}')
+            return None
+        try:
+            tl = self.tf.lookup_transform(self.p('base_frame'), scan.header.frame_id, Time())
+            tb = self.tf.lookup_transform(self.p('map_frame'), self.p('base_frame'),
+                                          Time.from_msg(scan.header.stamp),
+                                          timeout=Duration(seconds=0.5))
+        except TransformException as e:
+            self.get_logger().warn(f'relocalizar: sin TF ({e})')
+            return None
+        laser = (tl.transform.translation.x, tl.transform.translation.y,
+                 yaw_of(tl.transform.rotation))
+        amcl = (tb.transform.translation.x, tb.transform.translation.y,
+                yaw_of(tb.transform.rotation))
+        pts = rl.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
+                             scan.range_min, scan.range_max, laser)
+        res = m.match(pts, amcl, float(self.p('reloc_ventana_m')),
+                      float(self.p('reloc_ventana_deg')))
+        ok, txt = rl.verdict(res)
+        _, _, dist, dyaw = rl.correction(amcl, res['pose'])
+        if not ok:
+            self.get_logger().warn(f'relocalizar ({why}): no corrijo, {txt}')
+            return None
+        if dist < float(self.p('reloc_umbral_m')) and abs(dyaw) < float(self.p('reloc_umbral_deg')):
+            self.get_logger().info(f'localización OK ({why}): LiDAR y AMCL a '
+                                   f'{dist * 100:.1f} cm, {dyaw:+.1f}°')
+            return None
+        x, y, yaw = res['pose']
+        out = PoseWithCovarianceStamped()
+        out.header.frame_id = self.p('map_frame')
+        out.header.stamp = scan.header.stamp
+        out.pose.pose.position.x, out.pose.pose.position.y = x, y
+        out.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        out.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = 0.03 ** 2
+        cov[35] = math.radians(2.0) ** 2
+        out.pose.covariance = cov
+        self.initialpose.publish(out)
+        self.get_logger().warn(f'relocalicé ({why}): AMCL estaba a {dist * 100:.1f} cm y '
+                               f'{dyaw:+.1f}° de lo que ve el LiDAR '
+                               f'({res["prior_inliers"] * 100:.0f} -> '
+                               f'{res["inliers"] * 100:.0f} % sobre el mapa)')
+        self.sleep(1.0)                        # que AMCL publique la TF nueva
+        return dist, dyaw
+
+    def clear_costmaps(self):
+        for cli in self.clear_cm:
+            if cli.service_is_ready():
+                cli.call_async(ClearEntireCostmap.Request())
+        self.sleep(0.5)
 
     def on_batt(self, msg):
         with self.lock:
@@ -492,9 +601,30 @@ class OptixBridge(Node):
         goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
         self.get_logger().info(f'Nav2 -> {zone} ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
-        res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')))
-        if res.status != GoalStatus.STATUS_SUCCEEDED:
-            raise StepError(f'Nav2 no pudo llegar a {zone} (estado {res.status})')
+        self.relocalize(f'antes de ir a {zone}')
+        fails = 0
+        resends = 0
+        while True:
+            goal.pose.header.stamp = self.get_clock().now().to_msg()
+            res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')))
+            if res.status != GoalStatus.STATUS_SUCCEEDED:
+                fails += 1
+                if fails > int(self.p('nav_reintentos')):
+                    raise StepError(f'Nav2 no pudo llegar a {zone} (estado {res.status})')
+                self.get_logger().warn(f'Nav2 no llegó a {zone} (estado {res.status}): limpio '
+                                       'costmaps, relocalizo y reintento')
+                self.clear_costmaps()
+                self.relocalize(f'tras fallar hacia {zone}')
+                continue
+            fixed = self.relocalize(f'al llegar a {zone}')
+            if fixed is None:
+                return
+            resends += 1
+            if resends > int(self.p('reloc_reintentos')):
+                self.get_logger().warn(f'{zone}: sigo con la corrección pendiente '
+                                       f'({fixed[0] * 100:.1f} cm, {fixed[1]:+.1f}°)')
+                return
+            self.get_logger().info(f'{zone}: reenvío la meta con la localización corregida')
 
     def do_arm(self, task):
         if self.p('brazo_simulado'):
@@ -585,6 +715,8 @@ class OptixBridge(Node):
         if self.p('carry') == 'tray':
             self.arm_action(self.pick, PickObject.Goal(source=PickObject.Goal.FROM_TRAY),
                             'pick_object (bandeja)')
+        if self.p('scan_antes_de_dejar'):
+            self.named('scan')
         mesa_i, mesa_u = self.mesas()
         st = dict(self.stations)
         st['INICIO'] = dict(st.get('INICIO') or {}, mesa_z=mesa_i)
