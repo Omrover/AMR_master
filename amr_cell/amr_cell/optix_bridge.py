@@ -28,7 +28,7 @@ import time
 
 import rclpy
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import DockRobot, NavigateToPose, UndockRobot
 from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import OccupancyGrid
@@ -43,6 +43,7 @@ from sensor_msgs.msg import BatteryState, CameraInfo, Image, LaserScan
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from amr_cell import approach
 from amr_cell import optix
 from amr_cell import relocalize as rl
 from amr_cell.mqtt_support import make_client
@@ -126,6 +127,14 @@ class OptixBridge(Node):
         # 3 dic: la aproximación final al UR3 se atora en los últimos cm. Si Nav2 falla
         # cerca de la zona, se da por llegado; el punto de dejar lo da la cámara (la cruz
         # roja de la mesa), así que unos cm de error del robot no importan.
+        # Acercamiento final con el LiDAR (13:45): Nav2 llega a un punto de espera
+        # acerc_retiro_m más lejos de la mesa; luego el robot se alinea paralelo al borde
+        # que ve a su derecha y se desliza hasta la distancia de la zona (medida al grabarla).
+        d('acercamiento_lidar', True)
+        d('acerc_retiro_m', 0.15)
+        d('acerc_inicio_m', 0.37)            # centro del robot al borde de la mesa de INICIO
+        d('acerc_ur3_m', 0.33)               # ... al tablero/borde del UR3
+        d('acerc_timeout_s', 25.0)
         d('llegada_cercana_m', 0.30)
         d('llegada_cercana_deg', 20.0)
         d('dejar_en_cruz', True)
@@ -222,6 +231,7 @@ class OptixBridge(Node):
         self.create_subscription(LaserScan, p('reloc_scan_topic'), self.on_scan,
                                  qos_profile_sensor_data, callback_group=cb)
         self.initialpose = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+        self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
         self.create_service(Trigger, '~/llegue', self.on_llegue, callback_group=cb)
         self.color = None
         self.color_info = None
@@ -790,14 +800,86 @@ class OptixBridge(Node):
         if zone not in self.zones:
             raise StepError(f'{zone}: sin coordenadas en zonas.yaml')
         x, y, yaw = self.zones[zone]
+        target = self.approach_target(zone)
+        if target is not None:
+            # punto de espera: acerc_retiro_m más lejos de la mesa (que está a la derecha)
+            off = float(self.p('acerc_retiro_m'))
+            x += off * math.cos(yaw + math.pi / 2.0)
+            y += off * math.sin(yaw + math.pi / 2.0)
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = self.p('map_frame')
         goal.pose.header.stamp = self.get_clock().now().to_msg()
         goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
         goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
-        self.get_logger().info(f'Nav2 -> {zone} ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
+        self.get_logger().info(f'Nav2 -> {zone} ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)'
+                               + (' [espera; luego acercamiento con LiDAR]' if target else ''))
         self.relocalize(f'antes de ir a {zone}')
+        self._nav_loop(zone, goal)
+        if target is not None:
+            self.lidar_approach(zone, target)
+
+    def approach_target(self, zone):
+        """Distancia (m) del centro del robot al borde de la mesa en la zona, o None si la
+        zona no usa acercamiento con el LiDAR."""
+        if not self.p('acercamiento_lidar'):
+            return None
+        val = {'INICIO': self.p('acerc_inicio_m'), 'UR3': self.p('acerc_ur3_m')}.get(zone)
+        return float(val) if val and float(val) > 0.0 else None
+
+    def scan_in_base(self, scan):
+        """Puntos (x, y) del escaneo en base_footprint (TF estática del láser) o None."""
+        if scan is None:
+            return None
+        try:
+            tl = self.tf.lookup_transform(self.p('base_frame'), scan.header.frame_id, Time())
+        except TransformException:
+            return None
+        laser = (tl.transform.translation.x, tl.transform.translation.y,
+                 yaw_of(tl.transform.rotation))
+        return [tuple(p) for p in rl.scan_points(scan.ranges, scan.angle_min,
+                                                 scan.angle_increment, scan.range_min,
+                                                 scan.range_max, laser, max_pts=720)]
+
+    def lidar_approach(self, zone, target):
+        """Se alinea paralelo al borde que ve a su derecha y se desliza hasta `target` m."""
+        end = time.monotonic() + float(self.p('acerc_timeout_s'))
+        stop = Twist()
+        why = 'tiempo agotado'
+        ang, dist = 0.0, float('nan')
+        try:
+            while time.monotonic() < end:
+                self.check_cancel()
+                pts = self.scan_in_base(self.scan)
+                fit = approach.fit_edge(pts or [], y_min=-(target + 0.45), y_max=-0.12)
+                if fit is None:
+                    why = 'no veo el borde de la mesa a la derecha'
+                    break
+                ang, dist, _ = fit
+                if dist < target - 0.04:
+                    why = f'quedó demasiado cerca ({dist * 100:.0f} cm)'
+                    break
+                vy, wz, done = approach.approach_step(ang, dist, target)
+                if done:
+                    why = None
+                    break
+                cmd = Twist()
+                cmd.linear.y, cmd.angular.z = vy, wz
+                self.cmd_pub.publish(cmd)
+                time.sleep(0.1)
+        finally:
+            self.cmd_pub.publish(stop)
+            self.cmd_pub.publish(stop)
+        if why is None:
+            self.get_logger().info(f'{zone}: acercamiento con LiDAR listo: a '
+                                   f'{dist * 100:.1f} cm del borde, {math.degrees(ang):+.1f}°')
+        else:
+            self.get_logger().warn(f'{zone}: acercamiento con LiDAR incompleto ({why}); a '
+                                   f'{dist * 100:.1f} cm del borde, {math.degrees(ang):+.1f}°')
+        self.sleep(0.5)
+        self.relocalize(f'tras acercarme a {zone}')
+
+    def _nav_loop(self, zone, goal):
         fails = 0
         resends = 0
         recoveries = 0
