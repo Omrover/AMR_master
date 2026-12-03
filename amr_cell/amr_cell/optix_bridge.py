@@ -555,6 +555,12 @@ class OptixBridge(Node):
                 elif r.rutina != DETENIDA or r.step is not None or self.fili_run:
                     r.say('EmpezarRutina ignorado: hay una rutina en curso')
                 else:
+                    # la rutina supone que arranca en INICIO: si el robot está lejos, que
+                    # primero navegue allá (con el acercamiento con LiDAR)
+                    if self.p('navegacion_real') and not self.p('nav_manual'):
+                        _, dist, _ = self.near_zone('INICIO')
+                        if dist > 0.40:
+                            r.zona_actual = 'EN_CAMINO'
                     acts += r.command('INICIAR', '', blocked=blocked, battery=level,
                                       zone_ok=self.zone_ok)
                     if r.rutina == EJECUTANDO:
