@@ -133,6 +133,7 @@ class OptixBridge(Node):
         # Punto intermedio del regreso a INICIO (x, y en map): evita el pasillo de atrás,
         # donde el piso hace patinar una llanta. [0, 0] = sin punto intermedio.
         d('via_regreso', [0.0, 0.0])
+        d('via_ida', [0.0, 0.0])             # igual, de INICIO al UR3 (14:40: se atoró arriba)
         d('acercamiento_lidar', True)
         d('acerc_retiro_m', 0.15)
         d('acerc_inicio_m', 0.37)            # centro del robot al borde de la mesa de INICIO
@@ -802,8 +803,9 @@ class OptixBridge(Node):
             return
         if zone not in self.zones:
             raise StepError(f'{zone}: sin coordenadas en zonas.yaml')
-        via = [float(v) for v in self.p('via_regreso')]
-        if zone == 'INICIO' and len(via) == 2 and (via[0] or via[1]) and zone in self.zones:
+        via = [float(v) for v in self.p({'INICIO': 'via_regreso', 'UR3': 'via_ida'}.get(
+            zone, 'via_regreso'))]
+        if zone in ('INICIO', 'UR3') and len(via) == 2 and (via[0] or via[1])                 and zone in self.zones:
             ix, iy, _ = self.zones[zone]
             try:
                 tf = self.tf.lookup_transform(self.p('map_frame'), self.p('base_frame'), Time())
