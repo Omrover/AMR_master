@@ -130,6 +130,9 @@ class OptixBridge(Node):
         # Acercamiento final con el LiDAR (13:45): Nav2 llega a un punto de espera
         # acerc_retiro_m más lejos de la mesa; luego el robot se alinea paralelo al borde
         # que ve a su derecha y se desliza hasta la distancia de la zona (medida al grabarla).
+        # Punto intermedio del regreso a INICIO (x, y en map): evita el pasillo de atrás,
+        # donde el piso hace patinar una llanta. [0, 0] = sin punto intermedio.
+        d('via_regreso', [0.0, 0.0])
         d('acercamiento_lidar', True)
         d('acerc_retiro_m', 0.15)
         d('acerc_inicio_m', 0.37)            # centro del robot al borde de la mesa de INICIO
@@ -799,6 +802,25 @@ class OptixBridge(Node):
             return
         if zone not in self.zones:
             raise StepError(f'{zone}: sin coordenadas en zonas.yaml')
+        via = [float(v) for v in self.p('via_regreso')]
+        if zone == 'INICIO' and len(via) == 2 and (via[0] or via[1]) and zone in self.zones:
+            ix, iy, _ = self.zones[zone]
+            try:
+                tf = self.tf.lookup_transform(self.p('map_frame'), self.p('base_frame'), Time())
+                far = math.hypot(tf.transform.translation.x - ix,
+                                 tf.transform.translation.y - iy) > 2.5
+            except TransformException:
+                far = False
+            if far:
+                vg = NavigateToPose.Goal()
+                vg.pose.header.frame_id = self.p('map_frame')
+                vyaw = math.atan2(iy - via[1], ix - via[0])
+                vg.pose.pose.position.x, vg.pose.pose.position.y = via[0], via[1]
+                vg.pose.pose.orientation.z = math.sin(vyaw / 2.0)
+                vg.pose.pose.orientation.w = math.cos(vyaw / 2.0)
+                self.get_logger().info(f'regreso por el punto intermedio ({via[0]:.2f}, '
+                                       f'{via[1]:.2f})')
+                self._nav_loop('punto intermedio', vg)
         x, y, yaw = self.zones[zone]
         target = self.approach_target(zone)
         if target is not None:
