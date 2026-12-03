@@ -51,7 +51,7 @@ optix_bridge:
     mesa_camara_inicio: 0.549
     pieza_min_sobre_mesa: 0.015
     mesa_inicio_z: 0.0              # 0 = mesa_z de INICIO en ~/maps/zonas.yaml (cell_teach)
-    ur3_sobre_inicio: 0.058         # cinta: 630 - 572 mm; 0 = mesa_z de UR3 en zonas.yaml
+    ur3_sobre_inicio: 0.065         # cinta 58 mm + 7 mm (3 dic: soltaba un poco bajo); 0 = zonas.yaml
     deteccion: true                 # false = plan B: agarrar en pieza_fija, sin cámara
     pieza_fija: [0.14, -0.55]
     pose_viaje: dock_view           # brazo al navegar sin pieza (dentro del robot)
