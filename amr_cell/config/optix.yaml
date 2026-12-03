@@ -36,7 +36,7 @@ optix_bridge:
     pick_attempts: 2
     carry: gripper                  # gripper | tray
     carry_pose: carry               # arm_server.yaml: TCP (0.30, 0, 0.72), gripper horizontal
-    drop_pose: [0.50, 0.0, 0.55]    # respaldo (base_footprint) sin zonas.yaml de UR3
+    drop_pose: [0.14, -0.50, 0.55]    # respaldo (base_footprint) sin zonas.yaml de UR3
     grasp_height: 0.045             # m sobre la base de la pieza, si no hay mesa_z de INICIO
     # Alturas fijas (2 dic): agarre en mesa de INICIO + altura_agarre (no la z de la cámara);
     # dejar en mesa del UR3 + altura_agarre, con la del UR3 = INICIO + ur3_sobre_inicio.
@@ -44,7 +44,7 @@ optix_bridge:
     mesa_inicio_z: 0.0              # 0 = mesa_z de INICIO en ~/maps/zonas.yaml (cell_teach)
     ur3_sobre_inicio: 0.058         # cinta: 630 - 572 mm; 0 = mesa_z de UR3 en zonas.yaml
     deteccion: true                 # false = plan B: agarrar en pieza_fija, sin cámara
-    pieza_fija: [0.62, 0.0]         # m en base_footprint (marcar ese punto en la mesa)
+    pieza_fija: [0.14, -0.55]         # m en base_footprint (marcar ese punto en la mesa)
     arm_speed: 0.5
     arm_timeout_s: 120.0
 
@@ -52,3 +52,9 @@ optix_bridge:
     battery_critical_v: 19.8        # CRITICA -> deja de navegar y va a CARGA
     status_stale_s: 3.0             # /llc/status llega a 2 Hz
     falla_tolerancia_s: 1.5         # falla del MCU más breve no detiene la rutina (el paro sí)
+    # Relocalización con el LiDAR antes de cada meta y al llegar (corrige AMCL por /initialpose)
+    relocalizar: true
+    reloc_umbral_m: 0.03
+    reloc_umbral_deg: 1.5
+    reloc_reintentos: 2             # reenvíos de la meta si al llegar AMCL estaba corrido
+    nav_reintentos: 1               # si Nav2 falla: limpiar costmaps, relocalizar y otra vez
