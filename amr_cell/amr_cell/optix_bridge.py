@@ -47,7 +47,7 @@ from amr_cell import approach
 from amr_cell import optix
 from amr_cell import relocalize as rl
 from amr_cell.mqtt_support import make_client
-from amr_cell.routine import Routine
+from amr_cell.routine import DETENIDA, EJECUTANDO, Routine
 from amr_interfaces.action import MoveArm, PickObject, PlaceObject
 from amr_interfaces.msg import LlcStatus, MissionState
 from amr_interfaces.srv import DetectObject
@@ -100,6 +100,10 @@ class OptixBridge(Node):
         # Navegación asistida (3 dic, IMU dañada): en vez de Nav2, el operador lleva el robot
         # con teleop a la marca de la zona y confirma con el servicio optix_bridge/llegue.
         d('nav_manual', False)
+        # Protocolo de la celda (3 dic, MoMA_Conexion_Optix/LEEME.md): 'fili' = EmpezarRutina /
+        # DetenerRutina (bool, por flanco), una rutina completa por flanco, y salida Rutina /
+        # Paso / Ciclos / Respuesta / PiezaEntregada. 'clasico' = INICIAR, PIEZA_LISTA, ...
+        d('protocolo', 'clasico')
         d('nav_manual_timeout_s', 900.0)
         d('brazo_simulado', True)
         d('t_sim_nav_s', 6.0)
@@ -215,6 +219,11 @@ class OptixBridge(Node):
         self.scan = None
         self.watch_t = 0.0
         self.watch_bad_since = None
+        self.fili_prev = None        # último EmpezarRutina (para el flanco false -> true)
+        self.fili_run = False        # hay una rutina de EmpezarRutina en curso
+        self.fili_falla = False      # la última rutina falló: hasta DetenerRutina = true
+        self.fili_pieza = False      # PiezaEntregada
+        self.fili_ciclos0 = 0
         self.arrived = threading.Event()
         self.waiting_zone = None
 
@@ -291,7 +300,7 @@ class OptixBridge(Node):
         host, port = b['host'], b['port']
         client.on_connect = self.on_connect
         client.on_disconnect = self.on_disconnect
-        client.on_message = lambda c, u, m: self.inbox.put(bytes(m.payload))
+        client.on_message = lambda c, u, m: self.inbox.put((bytes(m.payload), bool(m.retain)))
         client.connect_async(host, port, 30)
         client.loop_start()
         self.get_logger().info(f'broker de la celda: {host}:{port} como {b["user"] or "anónimo"}'
@@ -517,6 +526,67 @@ class OptixBridge(Node):
             self.fault_noted = False
         return lasting
 
+    def fili_command(self, tags, retained, blocked, level):
+        """Protocolo de la celda: EmpezarRutina / DetenerRutina."""
+        acts = []
+        r = self.routine
+        cmd = str(tags.get('Comando', '') or '').strip().upper()   # texto plano (compat.)
+        if cmd == 'INICIAR':
+            tags = dict(tags, EmpezarRutina=True)
+        elif cmd == 'DETENER':
+            tags = dict(tags, DetenerRutina=True)
+        if 'DetenerRutina' in tags and optix.truthy(tags['DetenerRutina']):
+            en_falla = self.fili_falla
+            self.fili_falla = False
+            self.fili_run = False
+            acts += r.command('DETENER')
+            r.say('DetenerRutina: falla reconocida, se acepta EmpezarRutina otra vez' if en_falla
+                  else 'DetenerRutina: OK, AMR detenido')
+        if 'EmpezarRutina' in tags:
+            val = optix.truthy(tags['EmpezarRutina'])
+            edge = val and self.fili_prev is not True
+            self.fili_prev = val
+            if edge:
+                if retained:
+                    r.say('EmpezarRutina ignorado: llegó como mensaje retenido (al reconectar)')
+                elif self.fili_falla:
+                    r.say('EmpezarRutina ignorado: la rutina quedó en FALLA; revisar el robot y '
+                          'mandar DetenerRutina = true')
+                elif r.rutina != DETENIDA or r.step is not None or self.fili_run:
+                    r.say('EmpezarRutina ignorado: hay una rutina en curso')
+                else:
+                    acts += r.command('INICIAR', '', blocked=blocked, battery=level,
+                                      zone_ok=self.zone_ok)
+                    if r.rutina == EJECUTANDO:
+                        self.fili_run = True
+                        self.fili_ciclos0 = r.ciclos
+                        self.fili_pieza = False
+                        self.mqtt.publish(self.topics['pieza'],
+                                          optix.payload({'PiezaEntregada': False}), qos=1,
+                                          retain=True)
+                        acts += r.command('PIEZA_LISTA')
+                        acts += r.command('MESA_LIBRE')
+                        r.say('EmpezarRutina: OK, rutina en curso')
+        return acts
+
+    def fili_after(self):
+        """Una rutina por flanco: al volver a INICIO tras entregar, se detiene. Si la rutina
+        se detuvo sin terminar (error), queda en FALLA."""
+        r = self.routine
+        if not self.fili_run:
+            return []
+        if r.ciclos > self.fili_ciclos0 and r.paso == 'ESPERANDO_PIEZA' and r.step is None:
+            self.fili_run = False
+            acts = r.stop('Rutina completa: en INICIO, esperando EmpezarRutina')
+            r.paso = 'EN_INICIO'
+            return acts
+        if r.rutina == DETENIDA and r.step is None:
+            self.fili_run = False
+            self.fili_falla = True
+            r.say(f'FALLA en {r.paso}: {r.respuesta}. Revisar el robot; DetenerRutina = true '
+                  'para rearmar')
+        return []
+
     def cycle(self):
         estop, fault, blocked, level, _, _ = self.robot()
         fault = self.lasting_fault(fault)
@@ -524,13 +594,18 @@ class OptixBridge(Node):
         acts = []
         while True:
             try:
-                raw = self.inbox.get_nowait()
+                raw, retained = self.inbox.get_nowait()
             except queue.Empty:
                 break
             if len(raw) > optix.MAX_PAYLOAD:
                 self.routine.say('Comando ignorado: mensaje demasiado grande')
                 continue
-            cmd, zone = optix.command(optix.read(raw))
+            tags = optix.read(raw)
+            if self.p('protocolo') == 'fili':
+                self.get_logger().info(f'Optix: {tags}')
+                acts += self.fili_command(tags, retained, blocked, level)
+                continue
+            cmd, zone = optix.command(tags)
             if not cmd:
                 continue                       # Optix puede mandar otros tags
             self.get_logger().info(f'Optix: {cmd} {zone}'.strip())
@@ -547,6 +622,8 @@ class OptixBridge(Node):
                 acts += self.routine.step_done(ok, detail)
         loc = self.loc_ok if self.p('navegacion_real') and not self.p('nav_manual') else True
         acts += self.routine.tick(estop, fault, loc, level)
+        if self.p('protocolo') == 'fili':
+            acts += self.fili_after()
         self.apply(acts)
         if self.routine.changed:
             self.publish_state()
@@ -587,8 +664,14 @@ class OptixBridge(Node):
             elif a[0] == 'arm':
                 self.start_step(self.do_arm, a[1])
             elif a[0] == 'piece':
-                self.mqtt.publish(self.topics['pieza'], optix.payload({'PiezaEntregada': a[1]}),
-                                  qos=1)
+                if self.p('protocolo') == 'fili':
+                    self.fili_pieza = True
+                    self.mqtt.publish(self.topics['pieza'],
+                                      optix.payload({'PiezaEntregada': True}), qos=1,
+                                      retain=True)
+                else:
+                    self.mqtt.publish(self.topics['pieza'],
+                                      optix.payload({'PiezaEntregada': a[1]}), qos=1)
 
     # ------------------------------------------------------------------ salida a Optix
 
@@ -611,6 +694,13 @@ class OptixBridge(Node):
         # Lo simulado se marca: la guía de la celda pide no hacerlo pasar por real.
         rutina = {'Rutina': r.rutina, 'Paso': r.paso, 'Ciclos': r.ciclos,
                   'Respuesta': ('[SIM] ' if self.simulated else '') + r.respuesta}
+        if self.p('protocolo') == 'fili':
+            estado = {'Conectado': True}
+            rutina = {'Rutina': 'FALLA' if self.fili_falla else
+                      ('EJECUTANDO' if (self.fili_run or r.step is not None) else 'DETENIDA'),
+                      'Paso': r.paso, 'Ciclos': r.ciclos,
+                      'Respuesta': ('[SIM] ' if self.simulated else '') + r.respuesta,
+                      'PiezaEntregada': bool(self.fili_pieza)}
         self.mqtt.publish(self.topics['estado'], optix.payload(estado), qos=1, retain=True)
         self.mqtt.publish(self.topics['rutina'], optix.payload(rutina), qos=1, retain=True)
         if r.changed:

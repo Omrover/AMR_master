@@ -64,6 +64,13 @@ def read(raw):
     return tags
 
 
+def truthy(x):
+    """Valor de un tag booleano de Optix (bool, número o texto)."""
+    if isinstance(x, str):
+        return x.strip().lower() in ('true', '1', 'si', 'sí', 'yes', 'on')
+    return bool(x)
+
+
 def command(tags):
     """(COMANDO, ZONA) en mayúsculas; ('', '') si el mensaje no trae comando."""
     cmd = str(tags.get('Comando', '') or '').strip().upper()

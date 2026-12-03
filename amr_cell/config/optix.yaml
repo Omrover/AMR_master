@@ -13,6 +13,7 @@ optix_bridge:
 
     navegacion_real: false          # false: cada traslado se simula (el robot no se mueve)
     nav_manual: false               # true: teleop a cada zona + servicio optix_bridge/llegue
+    protocolo: fili                 # 3 dic: EmpezarRutina/DetenerRutina (MoMA_Conexion_Optix/LEEME.md)
     brazo_simulado: true            # true: recoger/dejar se simulan
     t_sim_nav_s: 6.0
     t_sim_brazo_s: 4.0
