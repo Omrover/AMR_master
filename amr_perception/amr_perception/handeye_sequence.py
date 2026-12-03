@@ -27,7 +27,7 @@ from std_srvs.srv import Trigger
 
 from amr_interfaces.action import MoveArm
 
-SCAN = [math.pi, 1.0472, -0.9076, 0.1745]   # respaldo si no se encuentra arm_server.yaml
+SCAN = [math.pi, 1.2217, -1.7453, 1.1345]   # respaldo si no se encuentra arm_server.yaml
 
 # (dq1, dq2, dq3, dq4) en rad, antes de multiplicar por --scale.
 OFFSETS = [
