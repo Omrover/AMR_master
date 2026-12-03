@@ -79,11 +79,13 @@ class MapMatcher:
         return float(d.mean()), float((d < INLIER_M).mean())
 
     def _search(self, pts, center, xy_win, xy_step, yaw_win, yaw_step):
-        offs = np.arange(-xy_win, xy_win + 1e-9, xy_step)
+        n = max(1, int(round(xy_win / xy_step)))          # rejilla simétrica: incluye 0
+        offs = xy_step * np.arange(-n, n + 1)
         dx, dy = np.meshgrid(offs, offs)
         dx, dy = dx.ravel(), dy.ravel()
         best = (np.inf, center)
-        for dyaw in np.arange(-yaw_win, yaw_win + 1e-9, yaw_step):
+        k = max(1, int(round(yaw_win / yaw_step)))
+        for dyaw in yaw_step * np.arange(-k, k + 1):
             yaw = center[2] + dyaw
             c, s = math.cos(yaw), math.sin(yaw)
             px = c * pts[:, 0] - s * pts[:, 1]
@@ -104,6 +106,8 @@ class MapMatcher:
         _, p = self._search(pts, p, 0.03, 0.01, math.radians(1.0), math.radians(0.25))
         cost, inl = self.cost(pts, p)
         cost0, inl0 = self.cost(pts, prior)
+        if cost0 <= cost:                     # AMCL ya estaba en el mejor ajuste
+            p, cost, inl = tuple(prior), cost0, inl0
         edge = (abs(p[0] - prior[0]) > xy_win - 0.02 or abs(p[1] - prior[1]) > xy_win - 0.02
                 or abs(_wrap(p[2] - prior[2])) > yaw_win - math.radians(0.5))
         return {'pose': (float(p[0]), float(p[1]), _wrap(float(p[2]))), 'cost': cost,
