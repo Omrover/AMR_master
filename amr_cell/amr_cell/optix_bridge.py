@@ -158,7 +158,7 @@ class OptixBridge(Node):
         d('reloc_ventana_amplia_m', 0.6)
         d('reloc_ventana_amplia_deg', 30.0)
         d('recuperaciones', 2)              # pérdidas de localización recuperadas por traslado
-        d('nav_reintentos', 1)              # si Nav2 falla: limpiar costmaps y otra vez
+        d('nav_reintentos', 2)              # si Nav2 falla: limpiar costmaps y otra vez
         # Vigilante (3 dic, tras un choque con AMCL perdido): mientras navega, cada segundo
         # mira qué fracción del escaneo cae sobre el mapa en la pose de AMCL; si queda por
         # debajo de loc_min_coincidencia durante loc_perdida_s, cancela Nav2 y detiene.
@@ -314,7 +314,7 @@ class OptixBridge(Node):
         res = m.match(pts, amcl, float(self.p('reloc_ventana_m')),
                       float(self.p('reloc_ventana_deg')))
         ok, txt = rl.verdict(res)
-        if not ok and res['prior_inliers'] < float(self.p('loc_min_coincidencia')):
+        if not ok:      # la ventana normal no alcanzó: probar una amplia (solo >= 80 %)
             wide = m.match(pts, amcl, float(self.p('reloc_ventana_amplia_m')),
                            float(self.p('reloc_ventana_amplia_deg')))
             if wide['inliers'] >= 0.80 and rl.verdict(wide)[0]:
