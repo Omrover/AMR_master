@@ -76,5 +76,5 @@ optix_bridge:
     relocalizar: true
     reloc_umbral_m: 0.06            # 3 dic: reenviar la meta solo si al llegar quedó a > 6 cm
     reloc_umbral_deg: 1.5
-    reloc_reintentos: 1             # 3 dic: un reenvío (en INICIO quedó 17 cm lejos de la mesa sin él)
+    reloc_reintentos: 0             # 13:55: sin reenvío; el acercamiento con LiDAR ajusta la posición final
     nav_reintentos: 2               # si Nav2 falla: limpiar costmaps, relocalizar y otra vez
