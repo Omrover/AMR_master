@@ -87,3 +87,16 @@ def test_zones():
     assert set(z) == {'INICIO', 'CARGA'}
     assert z['INICIO'][:2] == (1.0, 2.0) and math.isclose(z['INICIO'][2], math.pi / 2)
     assert optix.read_zones(os.path.join(d, 'nada.yaml')) == {}
+
+
+def test_brief_mcu_fault_is_filtered():
+    f = optix.Sostenida()
+    assert f.update(False, 0.0, 1.5) is False
+    assert f.update(True, 10.0, 1.5) is False        # empieza la falla
+    assert f.update(True, 10.5, 1.5) is False
+    assert f.update(False, 10.8, 1.5) is False       # la RoboClaw volvió: no detiene
+    assert f.update(True, 20.0, 1.5) is False        # otra falla, cuenta desde cero
+    assert f.update(True, 21.0, 1.5) is False
+    assert f.update(True, 21.5, 1.5) is True         # 1.5 s seguida: ahora sí detiene
+    assert abs(f.age(21.5) - 1.5) < 1e-9
+    assert f.update(True, 22.0, 0.0) is True         # tolerancia 0: como antes

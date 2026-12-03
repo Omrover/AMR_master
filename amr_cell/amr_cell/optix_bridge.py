@@ -124,6 +124,10 @@ class OptixBridge(Node):
         d('battery_low_v', 21.0)
         d('battery_critical_v', 19.8)
         d('status_stale_s', 3.0)
+        # Una falla del MCU (RoboClaw sin contestar, enlace) más corta que esto no detiene la
+        # rutina: la RoboClaw 128 se pierde ~0.3 s al arrancar y vuelve sola (3 dic). El paro
+        # de emergencia no se filtra: detiene siempre al instante.
+        d('falla_tolerancia_s', 1.5)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.p = p
 
@@ -143,6 +147,8 @@ class OptixBridge(Node):
         self.pose = (0.0, 0.0, 0.0)
         self.loc_ok = False
         self.docked = False
+        self.fault_filter = optix.Sostenida()
+        self.fault_noted = False
 
         cb = ReentrantCallbackGroup()
         self.create_subscription(LlcStatus, 'llc/status', self.on_llc, LATCHED, callback_group=cb)
@@ -266,8 +272,26 @@ class OptixBridge(Node):
 
     # ------------------------------------------------------------------ ciclo
 
+    def lasting_fault(self, fault):
+        """La falla del MCU solo cuenta para detener la rutina si dura falla_tolerancia_s."""
+        now = time.monotonic()
+        lasting = self.fault_filter.update(fault, now, float(self.p('falla_tolerancia_s')))
+        busy = self.routine.rutina != 'DETENIDA' or self.routine.step is not None
+        if fault and not lasting and busy and not self.fault_noted:
+            self.fault_noted = True
+            self.get_logger().warn('falla del MCU: espero '
+                                   f'{float(self.p("falla_tolerancia_s")):.1f} s a que se '
+                                   'recupere antes de detener la rutina')
+        if not fault and self.fault_noted:
+            self.fault_noted = False
+            self.get_logger().info('el MCU se recuperó de la falla: la rutina sigue')
+        if lasting:
+            self.fault_noted = False
+        return lasting
+
     def cycle(self):
         estop, fault, blocked, level, _, _ = self.robot()
+        fault = self.lasting_fault(fault)
         self.update_pose()
         acts = []
         while True:
