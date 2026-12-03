@@ -120,6 +120,9 @@ class OptixBridge(Node):
         # 3 dic: las mesas quedan a la DERECHA del robot (-y) y la scan mira hacia allá
         # (q1 = 90°); al UR3 también pasa por scan antes de dejar (camino conocido).
         d('scan_antes_de_dejar', True)
+        # Pose del brazo para navegar SIN pieza (3 dic): dock_view queda dentro del
+        # contorno del robot; con stow el brazo rozó la mesa de INICIO en el camino.
+        d('pose_viaje', 'dock_view')
         d('grasp_height', 0.045)             # m sobre la base de la pieza (respaldo)
         d('detect_attempts', 2)
         d('pick_attempts', 2)
@@ -673,6 +676,9 @@ class OptixBridge(Node):
                         f'move_arm {pose}')
 
     def do_nav(self, zone):
+        # Sin pieza, el brazo viaja recogido dentro del robot (con pieza ya va en carry).
+        if not self.p('brazo_simulado') and self.held_z is None and self.p('pose_viaje'):
+            self.named(self.p('pose_viaje'))
         if self.p('nav_manual'):
             self.arrived.clear()
             self.waiting_zone = zone
@@ -865,7 +871,7 @@ class OptixBridge(Node):
         self.arm_action(self.place, PlaceObject.Goal(target=PlaceObject.Goal.TO_POSE,
                                                      place_pose=pose), 'place_object (UR3)')
         self.held_z = None
-        self.named('stow')
+        self.named(self.p('pose_viaje'))
 
     # ------------------------------------------------------------------ cierre
 
