@@ -150,6 +150,11 @@ class OptixBridge(Node):
         d('reloc_ventana_m', 0.25)
         d('reloc_ventana_deg', 10.0)
         d('reloc_reintentos', 2)            # reenvíos de la meta al llegar con error
+        # Si la ventana normal no alcanza (AMCL corrido > 25 cm: pasó en UR3, 3 dic), se
+        # prueba una amplia; solo se acepta con >= 80 % del escaneo sobre el mapa.
+        d('reloc_ventana_amplia_m', 0.6)
+        d('reloc_ventana_amplia_deg', 30.0)
+        d('recuperaciones', 2)              # pérdidas de localización recuperadas por traslado
         d('nav_reintentos', 1)              # si Nav2 falla: limpiar costmaps y otra vez
         # Vigilante (3 dic, tras un choque con AMCL perdido): mientras navega, cada segundo
         # mira qué fracción del escaneo cae sobre el mapa en la pose de AMCL; si queda por
@@ -306,6 +311,13 @@ class OptixBridge(Node):
         res = m.match(pts, amcl, float(self.p('reloc_ventana_m')),
                       float(self.p('reloc_ventana_deg')))
         ok, txt = rl.verdict(res)
+        if not ok and res['prior_inliers'] < float(self.p('loc_min_coincidencia')):
+            wide = m.match(pts, amcl, float(self.p('reloc_ventana_amplia_m')),
+                           float(self.p('reloc_ventana_amplia_deg')))
+            if wide['inliers'] >= 0.80 and rl.verdict(wide)[0]:
+                res, ok = wide, True
+                self.get_logger().warn(f'relocalizar ({why}): AMCL muy corrido; lo encontré '
+                                       'con la ventana amplia')
         _, _, dist, dyaw = rl.correction(amcl, res['pose'])
         if not ok:
             if res['prior_inliers'] < float(self.p('loc_min_coincidencia')):
@@ -708,11 +720,26 @@ class OptixBridge(Node):
         self.relocalize(f'antes de ir a {zone}')
         fails = 0
         resends = 0
+        recoveries = 0
         while True:
             goal.pose.header.stamp = self.get_clock().now().to_msg()
             self.watch_bad_since = None
-            res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')),
-                              watch=self.nav_watch if self.p('relocalizar') else None)
+            try:
+                res = self.action(self.nav, goal, 'Nav2', float(self.p('nav_timeout_s')),
+                                  watch=self.nav_watch if self.p('relocalizar') else None)
+            except StepError as e:
+                # El vigilante canceló Nav2 (AMCL perdido): ya quieto, relocalizar con la
+                # ventana amplia y reenviar la meta, en vez de abortar la rutina.
+                if 'localización perdida' not in str(e) or                         recoveries >= int(self.p('recuperaciones')):
+                    raise
+                recoveries += 1
+                self.get_logger().warn(f'{e}: me detengo, relocalizo y sigo hacia {zone} '
+                                       f'({recoveries}/{int(self.p("recuperaciones"))})')
+                self.sleep(1.0)
+                # si sigue perdido, relocalize lanza 'localización perdida' y la rutina para;
+                # si AMCL estaba bien (gente frente al LiDAR) o se corrigió, se reenvía la meta
+                self.relocalize(f'recuperando hacia {zone}')
+                continue
             if res.status != GoalStatus.STATUS_SUCCEEDED:
                 fails += 1
                 if fails > int(self.p('nav_reintentos')):
