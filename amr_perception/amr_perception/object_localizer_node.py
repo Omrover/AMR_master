@@ -84,6 +84,10 @@ class ObjectLocalizer(Node):
         d('center_offset', [0.0, 0.0, 0.0])
         d('ray_offset', 0.0)
         d('size_min', [0.0, 0.0])        # m (ancho, alto) vistos; 0 = sin límite
+        # ROI en el marco de salida (3 dic: un "cilindro fantasma" fuera de las líneas de la
+        # mesa): detect_object solo acepta piezas con x, y dentro. [0, 0] = sin límite.
+        d('roi_x', [0.0, 0.0])
+        d('roi_y', [0.0, 0.0])
         d('size_max', [0.0, 0.0])
         d('plane_fallback', False)       # sin profundidad: pie de la caja ∩ plano de la mesa
         d('table_z', 0.0)                # m en output_frame; 0 = estimarla de la profundidad
@@ -306,6 +310,16 @@ class ObjectLocalizer(Node):
                               exclude=[(b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy)
                                        for _, _, b, _ in boxes])
 
+    def in_roi(self, f):
+        rx = [float(v) for v in self.p('roi_x')]
+        ry = [float(v) for v in self.p('roi_y')]
+        x, y = float(f.xyz_out[0]), float(f.xyz_out[1])
+        if len(rx) == 2 and rx[0] < rx[1] and not rx[0] <= x <= rx[1]:
+            return False
+        if len(ry) == 2 and ry[0] < ry[1] and not ry[0] <= y <= ry[1]:
+            return False
+        return True
+
     def pose(self, f):
         m = PoseStamped()
         m.header.frame_id = f.frame
@@ -360,7 +374,7 @@ class ObjectLocalizer(Node):
                     arrival, found = self.result_arrival, list(self.results)
                 if arrival > t_req:
                     ok = [f for f in found if self.matches(f.cls, req.target_class)
-                          and f.score >= req.min_confidence]
+                          and f.score >= req.min_confidence and self.in_roi(f)]
                     if ok:
                         best = max(ok, key=lambda f: f.score)
                         break

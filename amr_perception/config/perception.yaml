@@ -41,6 +41,10 @@ object_localizer:
     # corrige ~1 cm lateral repetible (cámara o cero de q1).
     # D6 (1 dic) con el cilindro de 28.5 mm: ray_offset 0.02 (agarre centrado).
     ray_offset: 0.01                 # 3 dic: 1 cm menos (el agarre entraba de más)
+    # ROI (base_footprint) de la pieza en INICIO, entre las líneas blancas alrededor de la
+    # cruz: agarres buenos en x -0.14..0.11, y -0.49..-0.60; el fantasma salió en x 0.44.
+    roi_x: [-0.25, 0.28]
+    roi_y: [-0.75, -0.40]
     center_offset: [0.0, -0.01, 0.0]
     # Filtro por tamaño (source detections): ancho y alto VISTOS de la caja, en m; 0 = sin
     # límite. Se mide en ~/debug_image (cm de la caja verde) y se deja ~±40 %.
