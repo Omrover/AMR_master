@@ -55,8 +55,8 @@ optix_bridge:
     deteccion: true                 # false = plan B: agarrar en pieza_fija, sin cámara
     pieza_fija: [0.14, -0.55]
     pose_viaje: dock_view           # brazo al navegar sin pieza (dentro del robot)
-    llegada_cercana_m: 0.30         # Nav2 atorado a menos de esto de la zona = llegó
-    llegada_cercana_deg: 20.0
+    llegada_cercana_m: 0.25         # Nav2 atorado a menos de esto de la zona = llegó
+    llegada_cercana_deg: 12.0       # con 20° la cruz del UR3 quedaba fuera de alcance
     dejar_en_cruz: true             # en UR3, dejar donde la cámara ve la cruz roja
     mesa_camara_ur3: 0.591          # plano de la mesa del UR3 visto por la cámara         # m en base_footprint (marcar ese punto en la mesa)
     arm_speed: 0.5
