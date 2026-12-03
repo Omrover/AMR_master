@@ -58,5 +58,5 @@ optix_bridge:
     relocalizar: true
     reloc_umbral_m: 0.03
     reloc_umbral_deg: 1.5
-    reloc_reintentos: 2             # reenvíos de la meta si al llegar AMCL estaba corrido
+    reloc_reintentos: 0             # 3 dic: al llegar solo corrige AMCL (sin reenviar la meta)
     nav_reintentos: 2               # si Nav2 falla: limpiar costmaps, relocalizar y otra vez
