@@ -74,7 +74,7 @@ detector:
     # cartón/piernas no. Para el MobileNet-SSD VOC de prueba (bottle), 0.5.
     conf_threshold: 0.9
     classes: ''                      # 'bottle' o 'pieza_a,pieza_b'; '' = todas
-    max_rate_hz: 15.0
+    max_rate_hz: 3.0                 # 3 dic: la NUC iba saturada (Nav2 a 11 Hz); la pieza no se mueve
     labels_file: ''                  # '' = las del servidor / <modelo>.labels / VOC
     ncs_host: 127.0.0.1
     ncs_port: 5555

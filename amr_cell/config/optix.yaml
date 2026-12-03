@@ -65,6 +65,7 @@ optix_bridge:
     battery_low_v: 21.0             # 6S: BAJA -> termina la entrega y va a CARGA
     battery_critical_v: 19.8        # CRITICA -> deja de navegar y va a CARGA
     status_stale_s: 3.0             # /llc/status llega a 2 Hz
+    loc_max_age_s: 5.0              # 3 dic: con la NUC cargada la TF llegaba > 2 s tarde
     falla_tolerancia_s: 1.5         # falla del MCU más breve no detiene la rutina (el paro sí)
     # Relocalización con el LiDAR antes de cada meta y al llegar (corrige AMCL por /initialpose)
     relocalizar: true
