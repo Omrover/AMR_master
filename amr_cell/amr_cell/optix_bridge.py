@@ -307,6 +307,14 @@ class OptixBridge(Node):
             self.get_logger().info(f'localización OK ({why}): LiDAR y AMCL a '
                                    f'{dist * 100:.1f} cm, {dyaw:+.1f}°')
             return None
+        if (res['inliers'] < res['prior_inliers'] + 0.005 and dist < 0.08
+                and abs(dyaw) < 3.0):
+            # a lo largo de un pasillo el ajuste resbala unos cm sin mejorar: no es error
+            self.get_logger().info(f'localización OK ({why}): {dist * 100:.1f} cm, '
+                                   f'{dyaw:+.1f}° sin mejora clara ('
+                                   f'{res["prior_inliers"] * 100:.0f} -> '
+                                   f'{res["inliers"] * 100:.0f} %)')
+            return None
         x, y, yaw = res['pose']
         out = PoseWithCovarianceStamped()
         out.header.frame_id = self.p('map_frame')

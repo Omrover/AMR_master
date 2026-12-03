@@ -11,7 +11,10 @@ FAULT_BITS = ((1, 'RoboClaw 128'), (2, 'RoboClaw 129'), (4, 'IMU'), (8, 'CAN del
 # Mensajes de /rosout que el monitor ya cuenta por su lado (o que solo hacen ruido).
 QUIET = ('fallas MCU', 'Parameter controller_server.verbose', 'planner_id',
          'Execution of motions should always start', 'planning volume was not specified',
-         'Ignoring the state supplied')
+         'Ignoring the state supplied',
+         # AMCL al recibir /initialpose de la relocalización con la odometría un poco
+         # atrás de now(): inofensivo (el robot está quieto).
+         'Failed to transform initial pose')
 
 # (texto en el mensaje, pista)
 HINTS = (
@@ -25,7 +28,6 @@ HINTS = (
     ('sin coordenadas', 'enseñar la zona: ros2 run amr_cell cell_teach zona <ZONA>'),
     ('paro de emergencia', 'liberar: ros2 service call /llc/set_estop std_srvs/srv/SetBool '
                            '"{data: false}"'),
-    ('Failed to transform initial pose', 'dar otra vez la 2D Pose Estimate en RViz'),
     ('el MCU detuvo el brazo', 'paro breve o reinicio del MCU: revisar /llc/status'),
     ('Failed to make progress', 'si pasa al llegar a una zona: la meta está muy pegada a la '
                                 'mesa; enseñarla más lejos (ver K3)'),
