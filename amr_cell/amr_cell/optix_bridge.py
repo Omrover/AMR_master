@@ -39,7 +39,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import BatteryState, LaserScan
+from sensor_msgs.msg import BatteryState, CameraInfo, Image, LaserScan
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -123,6 +123,16 @@ class OptixBridge(Node):
         # Pose del brazo para navegar SIN pieza (3 dic): dock_view queda dentro del
         # contorno del robot; con stow el brazo rozó la mesa de INICIO en el camino.
         d('pose_viaje', 'dock_view')
+        # 3 dic: la aproximación final al UR3 se atora en los últimos cm. Si Nav2 falla
+        # cerca de la zona, se da por llegado; el punto de dejar lo da la cámara (la cruz
+        # roja de la mesa), así que unos cm de error del robot no importan.
+        d('llegada_cercana_m', 0.30)
+        d('llegada_cercana_deg', 20.0)
+        d('dejar_en_cruz', True)
+        d('mesa_camara_ur3', 0.591)          # mesa del UR3 vista por la cámara (plano de la cruz)
+        d('cruz_alcance_m', 0.62)            # radio máx. desde la base del brazo
+        d('camara_color', '/camera/color/image_raw')
+        d('camara_info', '/camera/color/camera_info')
         d('grasp_height', 0.045)             # m sobre la base de la pieza (respaldo)
         d('detect_attempts', 2)
         d('pick_attempts', 2)
@@ -213,6 +223,13 @@ class OptixBridge(Node):
                                  qos_profile_sensor_data, callback_group=cb)
         self.initialpose = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
         self.create_service(Trigger, '~/llegue', self.on_llegue, callback_group=cb)
+        self.color = None
+        self.color_info = None
+        self.create_subscription(Image, p('camara_color'),
+                                 lambda m: setattr(self, 'color', m), qos_profile_sensor_data,
+                                 callback_group=cb)
+        self.create_subscription(CameraInfo, p('camara_info'),
+                                 lambda m: setattr(self, 'color_info', m), 10, callback_group=cb)
         self.clear_cm = [self.create_client(ClearEntireCostmap, s, callback_group=cb) for s in
                          ('global_costmap/clear_entirely_global_costmap',
                           'local_costmap/clear_entirely_local_costmap')]
@@ -362,6 +379,61 @@ class OptixBridge(Node):
                                f'{res["inliers"] * 100:.0f} % sobre el mapa)')
         self.sleep(1.0)                        # que AMCL publique la TF nueva
         return dist, dyaw
+
+    def near_zone(self, zone):
+        """(¿cerca?, distancia m, dyaw °) del robot (AMCL) a la zona."""
+        if zone not in self.zones:
+            return False, float('inf'), 0.0
+        try:
+            tf = self.tf.lookup_transform(self.p('map_frame'), self.p('base_frame'), Time())
+        except TransformException:
+            return False, float('inf'), 0.0
+        x, y, yaw = self.zones[zone]
+        d = math.hypot(tf.transform.translation.x - x, tf.transform.translation.y - y)
+        dyaw = math.degrees(math.atan2(math.sin(yaw_of(tf.transform.rotation) - yaw),
+                                       math.cos(yaw_of(tf.transform.rotation) - yaw)))
+        ok = d <= float(self.p('llegada_cercana_m')) and \
+            abs(dyaw) <= float(self.p('llegada_cercana_deg'))
+        return ok, d, dyaw
+
+    def find_red_cross(self):
+        """Centro de la cruz roja de la mesa (imagen de color) en base_footprint, sobre el
+        plano z = mesa_camara_ur3. -> ((x, y), texto) o (None, por qué)."""
+        import numpy as np
+        m, ci = self.color, self.color_info
+        if m is None or ci is None:
+            return None, 'sin imagen de color'
+        arr = np.frombuffer(m.data, dtype=np.uint8).reshape(m.height, m.width, -1)[:, :, :3]
+        arr = arr.astype(np.int16)
+        if m.encoding.lower().startswith('bgr'):
+            arr = arr[:, :, ::-1]
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        ys, xs = np.nonzero((r > 120) & (r > g + 60) & (r > b + 60))
+        if len(xs) < 30:
+            return None, f'no veo la cruz roja ({len(xs)} píxeles rojos)'
+        u, v = float(np.median(xs)), float(np.median(ys))
+        k = np.array(ci.k, dtype=np.float64).reshape(3, 3)
+        sx, sy = m.width / float(ci.width), m.height / float(ci.height)
+        ray = np.array([(u - k[0, 2] * sx) / (k[0, 0] * sx), (v - k[1, 2] * sy) / (k[1, 1] * sy),
+                        1.0])
+        try:
+            tf = self.tf.lookup_transform(self.p('base_frame'), m.header.frame_id, Time())
+        except TransformException as e:
+            return None, f'sin TF de la cámara ({e})'
+        q, t = tf.transform.rotation, tf.transform.translation
+        x, y, z, w = q.x, q.y, q.z, q.w
+        rot = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        d = rot @ ray
+        if d[2] >= -1e-3:
+            return None, 'la cámara no mira hacia la mesa'
+        s = (float(self.p('mesa_camara_ur3')) - t.z) / d[2]
+        px, py = t.x + s * d[0], t.y + s * d[1]
+        reach = math.hypot(px - 0.1194, py)
+        if reach > float(self.p('cruz_alcance_m')):
+            return None, f'la cruz está en ({px:.2f}, {py:.2f}), fuera de alcance ({reach:.2f} m)'
+        return (float(px), float(py)), f'cruz roja en ({px:.3f}, {py:.3f}) ({len(xs)} px)'
 
     def clear_costmaps(self):
         for cli in self.clear_cm:
@@ -738,7 +810,19 @@ class OptixBridge(Node):
             except StepError as e:
                 # El vigilante canceló Nav2 (AMCL perdido): ya quieto, relocalizar con la
                 # ventana amplia y reenviar la meta, en vez de abortar la rutina.
-                if 'localización perdida' not in str(e) or                         recoveries >= int(self.p('recuperaciones')):
+                if 'localización perdida' not in str(e):
+                    raise
+                if recoveries >= int(self.p('recuperaciones')):
+                    self.sleep(1.0)
+                    try:
+                        self.relocalize(f'última vez hacia {zone}')
+                    except StepError:
+                        raise e
+                    near, dist, dyaw = self.near_zone(zone)
+                    if near:
+                        self.get_logger().warn(f'{zone}: me quedé a {dist * 100:.0f} cm y '
+                                               f'{dyaw:+.0f}°; lo doy por llegado')
+                        return
                     raise
                 recoveries += 1
                 self.get_logger().warn(f'{e}: me detengo, relocalizo y sigo hacia {zone} '
@@ -750,12 +834,17 @@ class OptixBridge(Node):
                 continue
             if res.status != GoalStatus.STATUS_SUCCEEDED:
                 fails += 1
+                self.relocalize(f'tras fallar hacia {zone}')
+                near, dist, dyaw = self.near_zone(zone)
+                if near:
+                    self.get_logger().warn(f'Nav2 se atoró a {dist * 100:.0f} cm y {dyaw:+.0f}° '
+                                           f'de {zone}; lo doy por llegado')
+                    return
                 if fails > int(self.p('nav_reintentos')):
                     raise StepError(f'Nav2 no pudo llegar a {zone} (estado {res.status})')
                 self.get_logger().warn(f'Nav2 no llegó a {zone} (estado {res.status}): limpio '
                                        'costmaps, relocalizo y reintento')
                 self.clear_costmaps()
-                self.relocalize(f'tras fallar hacia {zone}')
                 continue
             fixed = self.relocalize(f'al llegar a {zone}')
             if fixed is None:
@@ -871,6 +960,16 @@ class OptixBridge(Node):
         st = dict(self.stations)
         st['INICIO'] = dict(st.get('INICIO') or {}, mesa_z=mesa_i)
         st['UR3'] = dict(st.get('UR3') or {}, mesa_z=mesa_u)
+        if self.p('scan_antes_de_dejar') and self.p('dejar_en_cruz'):
+            self.sleep(float(self.p('scan_settle_s')))
+            self.color = None
+            self.sleep(0.5)                    # una imagen tomada ya quieto en scan
+            cross, txt = self.find_red_cross()
+            if cross is not None:
+                st['UR3'] = dict(st['UR3'], dejar=cross)
+                self.get_logger().info(f'dejar sobre la {txt}')
+            else:
+                self.get_logger().warn(f'{txt}: dejo en el punto fijo de zonas.yaml')
         (x, y, z), how = optix.place_target(st, self.held_z, self.p('drop_pose'),
                                             float(self.p('grasp_height')))
         self.get_logger().info(f'dejar en ({x:.3f}, {y:.3f}, {z:.3f}) '
