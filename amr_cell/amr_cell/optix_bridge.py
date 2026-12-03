@@ -133,6 +133,8 @@ class OptixBridge(Node):
         d('ur3_sobre_inicio', 0.058)         # m; 0 = mesa_z de UR3 en zonas.yaml
         d('deteccion', True)                 # false = plan B: agarrar en pieza_fija
         d('pieza_fija', [0.14, -0.55])       # m en base_footprint (con deteccion: false)
+        d('mesa_camara_inicio', 0.0)         # mesa de INICIO vista por la cámara; 0 = sin filtro
+        d('pieza_min_sobre_mesa', 0.015)     # centro de la pieza al menos esto sobre esa mesa
         d('arm_speed', 0.5)
         d('arm_timeout_s', 120.0)
         d('battery_low_v', 21.0)
@@ -817,6 +819,15 @@ class OptixBridge(Node):
                 if mesa is None and pp.z < 0.30:
                     raise StepError(f'la pieza salió en z = {pp.z:.3f}: no agarro (sin '
                                     'mesa_z de INICIO; cell_teach mesa INICIO)')
+                floor = float(self.p('mesa_camara_inicio'))
+                if floor > 0.0 and pp.z < floor + float(self.p('pieza_min_sobre_mesa')):
+                    # una marca plana en la mesa, no un cilindro parado: no se agarra
+                    if i + 1 >= tries:
+                        raise StepError(f'detección al ras de la mesa (z cámara {pp.z:.3f}, '
+                                        f'mesa {floor:.3f}): parece una marca, no la pieza')
+                    self.get_logger().warn(f'descarto una detección al ras de la mesa (z '
+                                           f'{pp.z:.3f}); vuelvo a buscar')
+                    continue
             got = optix.pick_point(cam, mesa, altura,
                                    None if self.p('deteccion') else self.p('pieza_fija'))
             if got is None:
