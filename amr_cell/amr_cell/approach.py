@@ -37,7 +37,7 @@ def fit_edge(points, x_min=-0.25, x_max=0.25, y_min=-1.0, y_max=-0.15, iters=3, 
 
 
 def approach_step(angle, dist, target, k_lin=0.8, k_ang=1.0, v_max=0.06, w_max=0.15,
-                  v_min=0.025, tol_d=0.012, tol_a=math.radians(1.5)):
+                  v_min=0.035, w_min=0.10, tol_d=0.012, tol_a=math.radians(1.5)):
     """Una iteración del control. dist/target: distancia del centro al borde (a la derecha).
     -> (vy, wz, listo). vy < 0 = hacia la derecha (hacia la mesa)."""
     err_d = dist - target
@@ -54,6 +54,6 @@ def approach_step(angle, dist, target, k_lin=0.8, k_ang=1.0, v_max=0.06, w_max=0
     if not done_a:
         # el borde se ve con pendiente a = tan(-θ): girar con +a lo deja paralelo
         wz = max(min(k_ang * angle, w_max), -w_max)
-        if abs(wz) < 0.05:
-            wz = math.copysign(0.05, wz)
+        if abs(wz) < w_min:                      # llantas a >= ~0.45 rad/s (RoboClaw)
+            wz = math.copysign(w_min, wz)
     return vy, wz, False
